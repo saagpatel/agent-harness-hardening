@@ -4,6 +4,8 @@ on:
     branches: [feat/probe-matrix]
   pull_request:
     paths: ["sandbox-probe-matrix/**", ".github/workflows/sandbox-probe-matrix.yml"]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
