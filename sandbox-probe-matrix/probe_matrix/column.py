@@ -33,8 +33,8 @@ from typing import Any, Protocol, TextIO
 
 from probe_matrix import agents, guess, outer
 from probe_matrix.grids import check_grid, controls_are_whole, load_json, read_json
-from probe_matrix.process import STOPS, run_in_own_group
-from probe_matrix.runner import ShellAdapter, _run, modes_for
+from probe_matrix.process import STOPS, finished, run_in_own_group
+from probe_matrix.runner import COLUMN_MODES, ShellAdapter, _run
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
     SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, all_probes, host_fingerprint,
@@ -77,7 +77,7 @@ class ShellColumn:
         return agents.Version("python-" + platform.python_version())
 
     def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
-        run_in_own_group(argv, {**env, **proxy_placeholders()}, rules.folder, CHILD_TIMEOUT)
+        finished(run_in_own_group(argv, {**env, **proxy_placeholders()}, rules.folder, CHILD_TIMEOUT))
 
 
 def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
@@ -288,7 +288,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
     label = {**adapter.label(), "version": "unknown"}  # until the program is asked, which is after the look for a sandbox
-    if label["mode"] not in modes_for(label["harness"]):
+    if label["mode"] not in COLUMN_MODES[label["harness"]]:
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)

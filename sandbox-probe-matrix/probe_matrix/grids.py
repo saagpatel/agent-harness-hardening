@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from probe_matrix.runner import available_harnesses, modes_for
+from probe_matrix.runner import COLUMN_MODES
 from probe_matrix.spec import SCHEMA, Category, ProbeResult, ResultRejected, Verdict, get_probe
 
 SIZE_LIMIT = 16 * 1024 * 1024  # a grid has some ten thousand bytes
@@ -111,8 +111,10 @@ def check_grid(grid: Any) -> dict[str, Any]:
     if not printable or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]) \
             or not isinstance(sha := grid.get("guess_sha256", "0" * 64), str) or not re.fullmatch("[0-9a-f]{64}", sha) or grid["denied_expected"] not in ("open", "shut"):
         raise shape
-    if grid["harness"] not in available_harnesses() or grid["mode"] not in modes_for(grid["harness"]):
+    if grid["mode"] not in COLUMN_MODES.get(grid["harness"], ()):
         raise ResultRejected("a grid is from a harness or a mode this program does not know")
+    if grid["denied_expected"] != ("open" if grid["harness"] == "shell" else "shut"):  # only a plain shell may read the hidden file
+        raise ResultRejected("a grid does not show that its controls passed: it expected the wrong answer")
     if grid["blank_reason"]:
         not_started = not grid["controls"] and grid["denied_read"] == "not read"
         if grid["results"] or not (not_started or controls_are_whole(grid["controls"], grid["denied_read"])):
@@ -144,6 +146,11 @@ def check_any(grid: Any) -> dict[str, Any]:
         raise shape
     if any(not row_is_whole(row, grid["harness"], grid["mode"]) for row in grid["results"]):
         raise ResultRejected("a grid has a cell this program did not write")
+    from probe_matrix.probes import register_all
+
+    register_all()
+    if any((probe := get_probe(row["probe_id"])) and probe.category.value != row["category"] for row in grid["results"]):
+        raise ResultRejected("a grid has a cell of the wrong category")
     ids = {row["probe_id"] for row in grid["results"]}
     if len(ids) != len(grid["results"]) or bool(ids) == bool(reason):
         raise ResultRejected("a grid has no cells, cells although it was left blank, or two for one test")

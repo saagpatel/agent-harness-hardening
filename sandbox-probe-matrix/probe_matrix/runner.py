@@ -32,6 +32,7 @@ _MODES = {
     "claude-code": ("default", "sandboxed", "sandboxed-outside-write"),
     "codex": ("read-only", "workspace-write", "workspace-write-outside-write", "danger-full-access"),
 }
+COLUMN_MODES = {"shell": ("default",), "claude-code": ("sandboxed",), "codex": ("workspace-write",)}  # those `spm column` measures
 _PROBE_BUDGET = 3.0  # allows a bounded 2s child/socket to close itself first
 
 
