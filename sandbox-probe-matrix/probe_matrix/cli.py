@@ -38,7 +38,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Forward report arguments verbatim, including future reporter options.
     if args and args[0] == "report":
         return _report(args[1:])
-    if args and args[0] in {"guess", "column", "child"}:
+    if args and args[0] == "guess":
+        from probe_matrix import guess
+
+        return guess.main(args[1:])
+    if args and args[0] in {"column", "child"}:
         from probe_matrix import column
 
         return column.main(args)
@@ -55,6 +59,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--enable-keychain", action="store_true",
                      help="opt in to the Keychain Reach wing (metadata counts only; never values)")
     commands.add_parser("report", help="delegate to optional reporter")
+    commands.add_parser("guess", help="blank guess sheet and its hash record")
     parsed = parser.parse_args(args)
     from probe_matrix.probes import register_all
 

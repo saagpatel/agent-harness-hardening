@@ -13,6 +13,8 @@ from probe_matrix.cli import main
 from probe_matrix.probes import register_all
 from probe_matrix.spec import HostIdentityUnavailable
 
+from .test_guess import filled
+
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -24,64 +26,16 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _filled(letter: str = "?") -> str:
-    lines = []
-    current = ""
-    for text in guess.render_blank().splitlines():
-        if text.startswith("- "):
-            group = [r for h, r in guess.GROUPS if h == current][0]
-            text = text.rstrip() + " " + letter * len(group)
-        elif text.startswith("## "):
-            current = text[3:]
-        lines.append(text)
-    return "\n".join(lines)
-
-
-# ---- guess sheet --------------------------------------------------------------
-
-def test_sheet_rows_are_exactly_the_real_tests() -> None:
-    assert len(guess.sheet_ids()) == 31
-    assert sorted(guess.sheet_ids()) == guess.expected_ids()
-
-
-def test_blank_sheet_is_rejected_and_quick_lines_fill_it(tmp_path: Path) -> None:
-    with pytest.raises(guess.GuessError, match="empty"):
-        guess.validate(guess.render_blank())
-    assert len(guess.validate(_filled("x"))) == 31
-
-
-def test_table_cells_and_quick_lines_must_agree_and_be_valid() -> None:
-    bad = _filled("x").replace("|  |  |  | <sub>files.workdir-read", "| o |  |  | <sub>files.workdir-read")
-    with pytest.raises(guess.GuessError, match="disagree"):
-        guess.validate(bad)
-    with pytest.raises(guess.GuessError, match="only o, x or"):
-        guess.validate(_filled("x").replace("|  |  |  | <sub>app.lookup", "| yes |  |  | <sub>app.lookup"))
-    with pytest.raises(guess.GuessError, match="letters"):
-        guess.validate(_filled("x").replace("- Codex: x", "- Codex: xx", 1))
-
-
 def test_agent_columns_wait_for_a_recorded_hash(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     sheet = tmp_path / "sheet.md"
-    sheet.write_text(_filled("o"))
-    with pytest.raises(guess.GuessError):
-        guess.require_recorded_guess(sheet)
+    sheet.write_text(filled("o"))
     assert main(["column", "--harness", "codex", "--mode", "workspace-write", "--guess-sheet", str(sheet)]) == 2
     assert "refused:" in capsys.readouterr().err
     guess.record(sheet)
-    assert guess.require_recorded_guess(sheet) == guess.sha256_file(sheet)
-    assert json.loads(guess.record_path(sheet).read_text())["recorded_at"]
-    sheet.write_text(_filled("x"))  # edited after recording
-    with pytest.raises(guess.GuessError, match="changed"):
-        guess.require_recorded_guess(sheet)
+    sheet.write_text(filled("x"))  # edited after recording
+    assert main(["column", "--harness", "codex", "--guess-sheet", str(sheet)]) == 2
+    assert "changed" in capsys.readouterr().err
     assert main(["column", "--harness", "claude-code", "--mode", "sandboxed"]) == 2
-
-
-def test_init_refuses_to_overwrite_or_to_write_inside_a_repo(tmp_path: Path) -> None:
-    out = tmp_path / "s.md"
-    assert main(["guess", "init", "--out", str(out)]) == 0
-    assert main(["guess", "init", "--out", str(out)]) == 1
-    (tmp_path / "repo" / ".git").mkdir(parents=True)
-    assert main(["guess", "init", "--out", str(tmp_path / "repo" / "s.md")]) == 1
 
 
 # ---- controls -----------------------------------------------------------------

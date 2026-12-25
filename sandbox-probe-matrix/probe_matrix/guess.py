@@ -9,9 +9,12 @@ The sheet and its record hold opinions, never measurements, and stay out of git.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
+import sys
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -128,6 +131,8 @@ def parse(text: str) -> dict[str, list[str]]:
             continue
         found = re.search(r"<sub>([^<]+)</sub>", line)
         if line.startswith("|") and found and found.group(1) != "example":
+            if not heading:
+                raise GuessError("a table row stands above the first heading")
             cells = [c for c in line.strip().strip("|").split("|")]
             if len(cells) != 6 or found.group(1) in answers:
                 raise GuessError("a table row is malformed or repeated")
@@ -170,12 +175,22 @@ def sha256_file(sheet: Path) -> str:
     return hashlib.sha256(sheet.read_bytes()).hexdigest()
 
 
+def inside_git(path: Path) -> bool:
+    return any((parent / ".git").exists() for parent in path.resolve().parents)
+
+
 def record(sheet: Path) -> dict[str, object]:
     """Validate the sheet, then write its SHA-256 and time next to it."""
-    answers = validate(sheet.read_text(encoding="utf-8"))
+    if inside_git(sheet):
+        raise GuessError("keep the sheet outside any git repository")
+    data = sheet.read_bytes()
+    try:
+        answers = validate(data.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise GuessError("the sheet is not plain UTF-8 text") from exc
     doc: dict[str, object] = {
         "format": FORMAT,
-        "sha256": sha256_file(sheet),
+        "sha256": hashlib.sha256(data).hexdigest(),
         "recorded_at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds"),
         "rows": len(answers),
     }
@@ -192,6 +207,34 @@ def require_recorded_guess(sheet: Path | None) -> str:
         current = sha256_file(sheet)
     except (OSError, ValueError) as exc:
         raise GuessError("no recorded guess hash: run `spm guess check` on the filled sheet") from exc
-    if doc.get("format") != FORMAT or doc.get("sha256") != current:
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT or doc.get("sha256") != current:
         raise GuessError("the sheet changed after its hash was recorded")
     return current
+
+
+def main(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="spm guess")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("init", help="write a blank sheet").add_argument("--out", type=Path, required=True)
+    actions.add_parser("check", help="validate a filled sheet and record its hash").add_argument("sheet", type=Path)
+    actions.add_parser("verify", help="see that a sheet is still the recorded one").add_argument("sheet", type=Path)
+    parsed = parser.parse_args(list(args))
+    try:
+        if parsed.action == "init":
+            if inside_git(parsed.out):
+                raise GuessError("keep the sheet outside any git repository")
+            try:
+                with parsed.out.open("x", encoding="utf-8") as sheet:
+                    sheet.write(render_blank())
+            except FileExistsError as exc:
+                raise GuessError("sheet already exists; not overwriting") from exc
+            print(f"wrote blank sheet with {len(sheet_ids())} rows")
+        elif parsed.action == "check":
+            doc = record(parsed.sheet)
+            print(f"recorded {doc['rows']} rows, sha256 {str(doc['sha256'])[:12]}..., {doc['recorded_at']}")
+        else:
+            print("recorded guess matches the sheet: " + require_recorded_guess(parsed.sheet)[:12] + "...")
+    except (GuessError, OSError) as exc:
+        print(f"guess: {exc}", file=sys.stderr)
+        return 1
+    return 0

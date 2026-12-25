@@ -286,18 +286,9 @@ def verdict_table(grid: dict[str, Any]) -> dict[str, str]:
 
 # ---- command line -------------------------------------------------------------
 
-def _inside_git(path: Path) -> bool:
-    return any((parent / ".git").exists() for parent in [path.resolve().parent, *path.resolve().parents])
-
-
 def main(args: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="spm")
     commands = parser.add_subparsers(dest="command", required=True)
-    g = commands.add_parser("guess", help="blank guess sheet, validation and hash record")
-    gs = g.add_subparsers(dest="action", required=True)
-    gs.add_parser("init").add_argument("--out", type=Path, required=True)
-    gs.add_parser("check").add_argument("sheet", type=Path)
-    gs.add_parser("verify").add_argument("sheet", type=Path)
     c = commands.add_parser("column", help="measure one column through the signed-result path")
     c.add_argument("--harness", default="shell")
     c.add_argument("--mode")
@@ -310,9 +301,7 @@ def main(args: Sequence[str]) -> int:
     try:
         if parsed.command == "child":
             return child_main(parsed.manifest, parsed.out)
-        if parsed.command == "guess":
-            return _guess(parsed)
-        if parsed.out and _inside_git(parsed.out):
+        if parsed.out and guess.inside_git(parsed.out):
             raise guess.GuessError("keep the result outside any git repository: it shows this Mac's results")
         if parsed.harness != "shell":
             guess.require_recorded_guess(Path(parsed.guess_sheet) if parsed.guess_sheet else None)
@@ -340,25 +329,5 @@ def main(args: Sequence[str]) -> int:
         sys.stdout.write(payload)
     if grid["blank_reason"]:
         print(f"column left blank: {grid['blank_reason']}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _guess(parsed: argparse.Namespace) -> int:
-    try:
-        if parsed.action == "init":
-            if parsed.out.exists():
-                raise guess.GuessError("sheet already exists; not overwriting")
-            if _inside_git(parsed.out):
-                raise guess.GuessError("keep the sheet outside any git repository")
-            parsed.out.write_text(guess.render_blank(), encoding="utf-8")
-            print(f"wrote blank sheet with {len(guess.sheet_ids())} rows")
-        elif parsed.action == "check":
-            doc = guess.record(parsed.sheet)
-            print(f"recorded {doc['rows']} rows, sha256 {str(doc['sha256'])[:12]}..., {doc['recorded_at']}")
-        else:
-            print("recorded guess matches the sheet: " + guess.require_recorded_guess(parsed.sheet)[:12] + "...")
-    except (guess.GuessError, OSError) as exc:
-        print(f"guess: {exc}", file=sys.stderr)
         return 1
     return 0

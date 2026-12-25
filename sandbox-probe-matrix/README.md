@@ -36,11 +36,19 @@ uv run spm report --baseline baseline.json --diff
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
-## Columns, controls and signed results
+## Guesses first
+
+Write down what you expect each agent to be allowed to do before you measure it, so the result can prove you wrong.
 
 ```bash
 uv run spm guess init --out SHEET.md     # blank guess sheet (keep it outside git)
 uv run spm guess check SHEET.md          # validate, record SHA-256 and time next to it
+uv run spm guess verify SHEET.md         # is it still the sheet that was recorded?
+```
+
+## Columns, controls and signed results
+
+```bash
 uv run spm column --harness shell --out OUTSIDE/shell.json   # launcher -> measuring child -> signed result
 ```
 
