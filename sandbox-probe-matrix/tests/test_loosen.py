@@ -94,7 +94,7 @@ def test_without_the_file_or_with_a_pattern_in_its_path_nothing_is_opened(tmp_pa
     (tmp_path / "a file").write_text("")
     monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / "a file" / "x"))  # no folder can be made there
     grid, opened = _writable(make(tmp_path))
-    assert opened == [] and _saved(grid) is None and grid["blank_reason"] == "" and _verdicts(grid)["files.outside-write-open"] == "skipped"
+    assert opened == [] and _saved(grid) is None and grid["settings"]["loosen_left_out"] is True and grid["blank_reason"] == "" and _verdicts(grid)["files.outside-write-open"] == "skipped"
     (tmp_path / "dump").unlink()
     for name in ("[ab]", "a*", "a?"):
         monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / name))

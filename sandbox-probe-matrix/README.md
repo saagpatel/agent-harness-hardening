@@ -157,7 +157,7 @@ Each agent's own settings add exactly one sandbox rule to the column: deny readi
 `sandbox.filesystem.denyRead`). The grid's settings name the rules that were passed, and if the agent
 can still read the file, the column stays blank. `--loosen outside-write` adds one more rule on purpose, to show
 that only the expected cell changes. It allows writing to the one empty file the launcher made for this
-run, not to the folder around it. If that file could not be made, nothing is opened and the cell is "not
+run, not to the folder around it. If that file could not be made, nothing is opened, the settings say so (`loosen_left_out`) and the cell is "not
 tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is
 its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
 
