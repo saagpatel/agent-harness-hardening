@@ -35,21 +35,23 @@ uv run spm report --baseline baseline.json --diff
 ```
 
 A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
-`--save-baseline` refuse such a grid on either side. A file that is not a whole grid, with every field as this
-program writes it, is refused with exit code 2, and nothing is written. In a `run` grid or a baseline, a test this
+`--save-baseline` refuse such a grid on either side. A file that is not a whole grid, with every field of the
+right kind, is refused with exit code 2, and nothing is written. In a `run` grid or a baseline, a test this
 version does not know is let through, because an old baseline may hold one. A column must hold exactly the tests this
 version knows, so a column from a version with other tests must be measured again.
 
-`report --html` and `run --out` write a new file and never replace anything: a link, a folder, a pipe, a device and
-an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. Name a new file for each
-run, or delete the old one first. The disk must know hard links.
+`report --html`, `report --save-baseline` and `run --out` write a new file and never replace anything: a link, a folder, a
+pipe, a device and an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. The folder
+must exist, and its disk must know hard links. To renew a baseline, save it under a new name and then move it. The old one
+may be compared in the same command:
 
-`--save-baseline` replaces a file only if that is a baseline itself, and never a grid that is read in the same command.
-It needs at least one grid, all from one machine, and in each one test that was allowed or blocked. A list of whole
-grids is not a baseline, and a write-protected one stays. A new baseline can be read only by you, and
-an old one keeps its mode. `--diff` needs a harness and
-mode that both sides have, measured on the same machine. An output that is refused or cannot be written
-is one line and exit code 2.
+```bash
+uv run spm report --grid GRID.json --baseline baseline.json --diff --save-baseline new.json && mv new.json baseline.json
+```
+
+A baseline needs at least one grid, all from one machine, and in each one test that was allowed or blocked. Only you can read
+the new file. `--diff` needs a harness and mode that both sides have, measured on the same machine. A refusal of `report`, and
+an output that cannot be written, is one line and exit code 2.
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
