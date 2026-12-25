@@ -370,7 +370,7 @@ def test_the_launchers_rules_hold_for_agents_too(tmp_path: Path, monkeypatch: py
     for changes in ({"controls": {"open": "pass", "shut": "pass", "denied": "fail"}}, {"denied_read": "open"}):
         grid = edited(**changes)
         assert grid["results"] == [] and "did not hide" in grid["blank_reason"]
-    with pytest.raises(ResultRejected, match="has no cells"):
+    with pytest.raises(ResultRejected, match="exactly the expected list"):
         edited(results=[])
 
 

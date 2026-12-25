@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from probe_matrix import agents, guess, outer
-from probe_matrix.grids import check_grid, controls_are_whole, load_json
+from probe_matrix.grids import check_grid, controls_are_whole, load_json, read_json
 from probe_matrix.process import STOPS, run_in_own_group
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
@@ -247,7 +247,7 @@ def blank_reason(controls: dict[str, str], expected: str = "shut") -> str:
 
 def child_main(manifest_path: Path, out: Path) -> int:
     run = os.environ.pop(RUN_ENV, "")
-    manifest = load_json(manifest_path.read_bytes())
+    manifest = read_json(manifest_path)
     label = load_json(os.environ.pop("SPM_LABEL", "{}"))
     assert_safe_environment(args=[])
     expected = label.get("denied_expected", "shut")
@@ -271,7 +271,7 @@ def child_main(manifest_path: Path, out: Path) -> int:
 
 def _read_result(path: Path, run: str) -> dict[str, Any]:
     try:
-        doc = load_json(path.read_bytes())
+        doc = read_json(path)
     except (OSError, ValueError) as exc:
         raise ResultRejected("no result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
@@ -324,10 +324,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     controls = body["controls"]  # the child read the denied file before and after the tests: one wrong read is enough to fail
     controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
-    grid = _grid(label, host, guess_sha, body, reason)
-    if not reason and sorted(row["probe_id"] for row in grid["results"]) != guess.expected_ids():
-        raise ResultRejected("the results are not exactly the expected list of tests")
-    return grid
+    return _grid(label, host, guess_sha, body, reason)
 
 
 def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[str, Any], reason: str) -> dict[str, Any]:

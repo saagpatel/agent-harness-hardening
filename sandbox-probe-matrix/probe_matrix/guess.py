@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from probe_matrix.grids import load_json
+from probe_matrix.grids import read_json
 
 FORMAT = "spm-guess/v1"
 COLUMNS = ("Plain shell", "Claude Code (sandbox on)", "Codex (workspace-write)")
@@ -240,7 +240,7 @@ def require_recorded_guess(sheet: Path | None) -> str:
     except OSError as exc:
         raise GuessError("the sheet is not there or cannot be read") from exc
     try:
-        doc = load_json(record_path(sheet).read_bytes())
+        doc = read_json(record_path(sheet))
     except FileNotFoundError as exc:
         raise GuessError("no recorded guess hash: run `spm guess check` on the filled sheet") from exc
     except (OSError, ValueError) as exc:

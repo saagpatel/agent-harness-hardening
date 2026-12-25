@@ -15,7 +15,11 @@ import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from types import FrameType
 from typing import IO
 
 from probe_matrix.spec import ResultRejected
@@ -29,7 +33,7 @@ def run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, timeout: fl
                      capture: bool = False) -> tuple[int, bytes]:
     """The leader's exit status and what was printed until it ended, as bytes. Error output is never read. Raises
     TimeoutExpired, or ResultRejected if more than OUTPUT_LIMIT is printed. The group is ended in every case."""
-    stopped: set[int] = set()
+    seen: set[int] = set()
     said = bytearray()
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
     try:
@@ -50,10 +54,29 @@ def run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, timeout: fl
                 if pipe:
                     pipe.close()
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a stop that waited is raised here
-    if stopped:  # its handler came back without raising anything
-        raise SystemExit(128 + min(stopped))
+        with _noted(seen, {n for n in STOPS if n not in mask}):
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a stop that waited is raised here
+    if seen:  # its handler came back without raising anything
+        raise SystemExit(128 + min(seen))
     return proc.returncode, bytes(said)
+
+
+@contextmanager
+def _noted(seen: set[int], numbers: set[signal.Signals]) -> Iterator[None]:
+    """Note each stop that is delivered in this block, whenever it came, and call its own handler as usual."""
+    own = {n: handler for n in numbers if callable(handler := signal.getsignal(n))} if threading.current_thread() is threading.main_thread() else {}
+
+    def note(number: int, frame: FrameType | None) -> None:
+        seen.add(number)
+        own[signal.Signals(number)](number, frame)
+
+    for n in own:
+        signal.signal(n, note)
+    try:
+        yield
+    finally:
+        for n, handler in own.items():
+            signal.signal(n, handler)
 
 
 def _watch(proc: subprocess.Popen[bytes], left: bytes, said: bytearray, watched: set[int], timeout: float) -> set[int]:
