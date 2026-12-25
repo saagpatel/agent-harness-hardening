@@ -42,7 +42,8 @@ class _Stand(column.ShellColumn):
         self.expect, self.hide, self.before, self.after = expect, hide, before, after
 
     def label(self) -> dict[str, object]:
-        return {**super().label(), "denied_expected": self.expect}
+        agent = {"harness": "codex", "mode": "workspace-write", "denied_expected": "shut"}  # only an agent may claim a sandbox
+        return {**super().label(), **(agent if self.expect == "shut" else {})}
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         folder = Path(cwd)
@@ -109,10 +110,11 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
     cells = [ProbeResult(t, get_probe(t).category, Verdict.ALLOWED).to_json() for t in guess.expected_ids()]  # type: ignore[union-attr]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
-        (_Stand(before=lambda f: (f / "manifest.json").unlink()), "no result file"),
-        (_Stand(before=plant('{"run": "an older run"}')), "not from this run"),
-        *((_Stand(before=plant(text)), "no result file") for text in ("not json", "[" * 200_000)),
-        (_Stand(before=lambda f: (f / "result.json").symlink_to(precious)), "not from this run"),
+        *((_Stand(before=spoil), "exit status 2") for spoil in (  # the child ends with an error then
+            lambda f: (f / "manifest.json").unlink(), plant('{"run": "an older run"}'), lambda f: (f / "result.json").symlink_to(precious))),
+        (_Stand(after=lambda f: (f / "result.json").unlink()), "no result file"),
+        (_Stand(after=plant('{"run": "an older run"}')), "not from this run"),
+        *((_Stand(after=plant(text)), "no result file") for text in ("not json", "[" * 200_000)),
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
         *((_Stand(after=_edit_result(controls=odd)), "expected shape") for odd in ([], {}, dict.fromkeys(("open", "shut", "denied"), "yes"), dict.fromkeys(("open", "shut", "denied", "x"), "pass"))),
@@ -209,6 +211,15 @@ def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkey
     monkeypatch.setattr(column, "host_fingerprint", none)
     with pytest.raises(HostIdentityUnavailable):
         column.measure(_Stand(before=lambda f: pytest.fail("started")))
+
+
+def test_a_child_that_fails_after_a_whole_result_is_refused() -> None:
+    class Failing(column.ShellColumn):
+        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
+            super().execute(["/bin/sh", "-c", '"$@"; exit 3', "sh", *argv], env, cwd)
+
+    with pytest.raises(ResultRejected, match="exit status 3"):
+        column.measure(Failing())
 
 
 def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytest.MonkeyPatch) -> None:
