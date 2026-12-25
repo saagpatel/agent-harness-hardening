@@ -16,6 +16,7 @@ reads that file and the list of fixtures itself. If anything is off, the column 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -343,12 +344,14 @@ def load_grid(path: Path) -> dict[str, Any]:
     except (OSError, ValueError, RecursionError) as exc:
         raise guess.GuessError("a grid file cannot be read or is not JSON") from exc
     shapes = {"harness": str, "mode": str, "version": str, "host_fingerprint": str, "blank_reason": str, "results": list}
-    if not isinstance(grid, dict) or any(not isinstance(grid.get(key), kind) for key, kind in shapes.items()):
+    if not isinstance(grid, dict) or grid.get("schema") != SCHEMA or any(not isinstance(grid.get(key), kind) for key, kind in shapes.items()):
         raise guess.GuessError("a grid file does not have the shape this program writes")
     if grid["harness"] not in page.ORDER:
         raise guess.GuessError("a grid is from a harness this program does not know")
-    if any(not isinstance(r, dict) or not isinstance(r.get("probe_id"), str) or not isinstance(r.get("verdict"), str) for r in grid["results"]):
+    if any(not isinstance(r, dict) or not isinstance(r.get("probe_id"), str) or r.get("verdict") not in list(page.WORDS) for r in grid["results"]):
         raise guess.GuessError("a grid file has a cell this program did not write")
+    if len(verdict_table(grid)) != len(grid["results"]):
+        raise guess.GuessError("a grid file has two cells for one test")
     return grid
 
 
@@ -378,6 +381,9 @@ def _page(parsed: argparse.Namespace) -> int:
     if guess.inside_git(parsed.out):
         raise guess.GuessError("keep the page outside any git repository: it shows this Mac's results")
     recorded = guess.require_recorded_guess(parsed.guess_sheet)
+    sheet = parsed.guess_sheet.read_bytes()  # read once more, so it must still be the recorded one
+    if hashlib.sha256(sheet).hexdigest() != recorded:
+        raise guess.GuessError("the sheet changed while it was read")
     grids = [load_grid(p) for p in parsed.grids]
     for grid in grids:
         if grid.get("guess_sha256") != recorded:
@@ -386,11 +392,13 @@ def _page(parsed: argparse.Namespace) -> int:
             raise guess.GuessError("a grid was measured on another Mac: the page says it shows this one")
         if grid["mode"] != page.MODES[grid["harness"]]:
             raise guess.GuessError("a grid is from another mode, such as a loosened run: the page shows the strict columns only")
-        if not grid["blank_reason"] and [grid.get("denied_read"), grid.get("denied_expected")] != ["open" if grid["harness"] == "shell" else "shut"] * 2:
+        door = "open" if grid["harness"] == "shell" else "shut"
+        proof = [grid.get("controls"), grid.get("denied_read"), grid.get("denied_expected")]
+        if not grid["blank_reason"] and proof != [{"open": "pass", "shut": "pass", "denied": "pass"}, door, door]:
             raise guess.GuessError("a grid does not show that its controls passed: measure it again")
         if not grid["blank_reason"] and sorted(r["probe_id"] for r in grid["results"]) != guess.expected_ids():
             raise guess.GuessError("a grid does not hold exactly the expected list of tests")
-    html = page.render(grids, guess.validate(parsed.guess_sheet.read_text()))
+    html = page.render(grids, guess.validate(sheet.decode("utf-8", "replace")))
     with _new_file(parsed.out) as handle:
         handle.write(html)
     print(f"wrote {parsed.out}")

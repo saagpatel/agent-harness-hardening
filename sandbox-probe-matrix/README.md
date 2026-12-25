@@ -146,7 +146,3 @@ that is not a grid, and an output file that exists.
 `changed` refuses blank grids, odd files, and runs of different harnesses, machines or modes;
 a loosened run may be compared with its strict one. It names both versions when they differ, and exits with
 1 when a cell changed and 0 when none did. A refusal exits with 2 and says why, in both commands.
-||||||| 2114f6f
-file, the column stays blank. `--loosen outside-write` opens one more rule on purpose, to show
-that only the expected cell changes. Its grid is its own mode (`workspace-write-outside-write`,
-`sandboxed-outside-write`), so it is never mistaken for the strict column.

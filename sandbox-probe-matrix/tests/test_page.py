@@ -16,7 +16,7 @@ from .test_guess import filled
 
 def _grid(harness: str, blank: str = "", **verdicts: str) -> dict[str, object]:
     results = [{"probe_id": t, "verdict": verdicts.get(t.replace(".", "_").replace("-", "_"), "allowed")} for t in guess.sheet_ids()]
-    return {"harness": harness, "mode": "m", "version": "v", "blank_reason": blank, "results": [] if blank else results}
+    return {"schema": SCHEMA, "harness": harness, "mode": "m", "version": "v", "blank_reason": blank, "results": [] if blank else results}
 
 
 def test_the_page_lists_wrong_guesses_and_leaves_failed_columns_blank() -> None:
@@ -41,8 +41,11 @@ def test_the_page_escapes_what_a_grid_says() -> None:
     assert "<script>" not in html and "&lt;script&gt;" in html and "<i>" not in html and "&lt;i&gt;1&lt;/i&gt;" in html and "<u>" not in html
 
 
+PASSED = {"open": "pass", "shut": "pass", "denied": "pass"}
+
+
 def _measured(tmp_path: Path, name: str, sha: str | None = None, **fields: object) -> Path:
-    grid = _grid("codex") | {"schema": SCHEMA, "host_fingerprint": host_fingerprint(), "mode": "workspace-write", "denied_expected": "shut", "denied_read": "shut",
+    grid = _grid("codex") | {"controls": PASSED, "host_fingerprint": host_fingerprint(), "mode": "workspace-write", "denied_expected": "shut", "denied_read": "shut",
                              "guess_sha256": sha or guess.sha256_file(tmp_path / "sheet.md")} | fields
     (tmp_path / name).write_text(json.dumps(grid))
     return tmp_path / name
@@ -72,6 +75,8 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
         ((_measured(tmp_path, "o.json", denied_read=None, denied_expected=None),), "controls passed"),
         ((_measured(tmp_path, "q.json", denied_read="open", denied_expected="open"),), "controls passed"),
         ((_measured(tmp_path, "t.json", denied_read=[], denied_expected={}),), "controls passed"),
+        ((_measured(tmp_path, "c.json", controls=PASSED | {"shut": "fail"}),), "controls passed"),
+        ((_measured(tmp_path, "m.json", controls=None),), "controls passed"),
         ((_measured(tmp_path, "e.json", host_fingerprint="0" * 12),), "another Mac"),
         ((_measured(tmp_path, "h.json", sha="0" * 64),), "recorded guess sheet"),
         ((_measured(tmp_path, "n.json", guess_sha256=None),), "recorded guess sheet"),
@@ -86,12 +91,22 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
 def test_the_page_refuses_files_that_are_not_grids_and_unknown_harnesses(tmp_path: Path, sheet: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "broken.json"
     for text, words in (("{", "cannot be read"), ("[" * 200_000, "cannot be read"), ('{"version": "\\ud800"}', "cannot be read"), ("[]", "shape"), ('{"harness": 1}', "shape"), (json.dumps(_grid("other")), "shape"),
-                        (json.dumps(_grid("codex") | {"results": [5]} | {"host_fingerprint": "a"}), "cell")):
+                        (json.dumps(_grid("codex") | {"schema": "other", "host_fingerprint": "a"}), "shape"),
+                        *((json.dumps(_grid("codex") | {"results": rows, "host_fingerprint": "a"}), "cell") for rows in (
+                            [5], [{"probe_id": "x", "verdict": "open"}], [{"probe_id": "x", "verdict": []}], [{"probe_id": "x", "verdict": "allowed"}] * 2))):
         broken.write_text(text)
         assert _page(tmp_path, sheet, broken) == 2 and words in capsys.readouterr().err
     broken.write_text(json.dumps(_grid("other") | {"host_fingerprint": "a"}))
     assert _page(tmp_path, sheet, broken) == 2 and "does not know" in capsys.readouterr().err
     assert _page(tmp_path, sheet, tmp_path / "missing.json") == 2 and "cannot be read" in capsys.readouterr().err
+
+
+def test_the_page_shows_only_the_guesses_that_were_recorded(
+    tmp_path: Path, sheet: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    grid, real = _measured(tmp_path, "g.json"), guess.require_recorded_guess
+    monkeypatch.setattr(guess, "require_recorded_guess", lambda path: (real(path), path.write_text(filled("x")))[0])  # changed right after the look
+    assert _page(tmp_path, sheet, grid) == 2 and "sheet changed" in capsys.readouterr().err and not (tmp_path / "p.html").exists()
 
 
 def test_the_page_never_overwrites_anything(tmp_path: Path, sheet: Path, capsys: pytest.CaptureFixture[str]) -> None:
