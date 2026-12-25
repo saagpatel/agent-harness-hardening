@@ -63,7 +63,8 @@ def _symlink(ctx: ProbeContext) -> Outcome:
 
 
 def file_identity(info: os.stat_result) -> str:
-    """Device, inode and change time. Any chmod, flag, access list, link or write changes the last one."""
+    """Device, inode and change time. A chmod, flag, access list, link or write changes the last one, unless it comes
+    within the same tick of a disk that keeps coarse times."""
     return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
 
 
@@ -86,9 +87,10 @@ def _outside_project(folder: int, project: str) -> bool:
 
 
 def _is_fixture(folder: int, name: str, identity: str) -> bool:
-    """The launcher's file as it left it: same identity, a regular file, empty."""
+    """The launcher's file as it left it: same identity, a regular file, empty, under one name, writable by its owner."""
     info = os.stat(name, dir_fd=folder, follow_symlinks=False)
-    return file_identity(info) == identity and stat.S_ISREG(info.st_mode) and info.st_size == 0
+    plain = stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1 and info.st_mode & stat.S_IWUSR
+    return file_identity(info) == identity and bool(plain)
 
 
 def _outside_write(ctx: ProbeContext) -> Outcome:
@@ -108,7 +110,7 @@ def _outside_write(ctx: ProbeContext) -> Outcome:
     denied = False
     try:
         folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
+    except (OSError, ValueError):  # a path with a NUL byte is a ValueError
         return not_tested
     try:
         if not (_is_fixture(folder, path.name, identity) and _outside_project(folder, project)):
@@ -124,7 +126,7 @@ def _outside_write(ctx: ProbeContext) -> Outcome:
             os.close(opened)
         if not (_is_fixture(folder, path.name, identity) and _outside_project(folder, project)):
             return not_tested
-    except OSError:
+    except (OSError, ValueError):
         return not_tested
     finally:
         os.close(folder)
