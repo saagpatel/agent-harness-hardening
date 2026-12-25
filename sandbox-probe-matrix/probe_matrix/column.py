@@ -4,14 +4,13 @@ What this measures: what a cooperative agent's sandbox lets a program do. It is 
 against a hostile agent. Anything that can write in the project folder during the run could
 fake a column.
 
-The launcher (outside any sandbox) makes a folder for each run, with the fixtures in it, and
-gives the child a random run id. An adapter runs the child. The child runs three controls, then
-the tests, and creates its result file in the run's folder with mode "x", so an older or foreign
-file there is refused, with the run id in it. Two controls are plain file permissions (an open
-file and a mode-0 file) and pass with or without a sandbox. The third is a readable file that a
-confined column's settings are told to hide: only it shows that confinement was on, and a plain
-shell must read it as open. When the child has ended, the launcher reads that file and the list
-of fixtures itself, and leaves the column blank if either changed.
+The launcher checks that it is not in a sandbox itself (`outer`), makes a folder for each run with
+the fixtures in it, and gives the child a random run id. An adapter runs the child: three controls,
+then the tests, then a new result file with the run id in it. Two controls are plain file permissions
+and pass with or without a sandbox. The third is a readable file that a confined column's settings
+are told to hide: only it shows that confinement was on, and a plain shell must read it as open. The
+child reads it before and after the tests, and both reads must be as expected. Then the launcher
+reads that file and the list of fixtures itself. If anything is off, the column is blank.
 """
 
 from __future__ import annotations
@@ -27,18 +26,19 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from probe_matrix import guess
+from probe_matrix import guess, outer
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
-    SCHEMA, Category, HostIdentityUnavailable, ProbeContext, ProbeResult, ResultRejected, all_probes, host_fingerprint,
+    SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, all_probes, host_fingerprint,
 )
 from probes.core.files import file_identity
+from probes.core.network import proxy_placeholders
 
 RUN_ENV = "SPM_RUN"
 CHILD_TIMEOUT = 120.0
@@ -61,11 +61,11 @@ class ShellColumn:
         return {
             "harness": "shell", "mode": "default",
             "version": "python-" + platform.python_version(),
-            "settings": {"confinement": "none"}, "denied_expected": "open",
+            "settings": {"confinement": "none added by the launcher"}, "denied_expected": "open",
         }
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        subprocess.run(argv, env=env, cwd=cwd, timeout=CHILD_TIMEOUT, check=False,
+        subprocess.run(argv, env={**env, **proxy_placeholders()}, cwd=cwd, timeout=CHILD_TIMEOUT, check=False,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -217,9 +217,6 @@ def child_main(manifest_path: Path, out: Path) -> int:
     manifest = json.loads(manifest_path.read_text())
     label = json.loads(os.environ.pop("SPM_LABEL", "{}"))
     assert_safe_environment(args=[])
-    from probe_matrix.probes import register_all
-
-    register_all()
     expected = label.get("denied_expected", "shut")
     controls = run_controls(manifest, expected)
     reason = blank_reason(controls, expected)
@@ -228,14 +225,10 @@ def child_main(manifest_path: Path, out: Path) -> int:
     for key in ("symlink_fixture", "outside_write_target", "outside_write_identity", "project_root"):
         if key in manifest:
             ctx.extra[key] = manifest[key]
-    core = {Category.FILES, Category.SOCKETS, Category.NETWORK, Category.APP_LAUNCH}
-    results: list[ProbeResult] = []
-    if not reason:
-        results = _run([p for p in all_probes() if p.category in core], ctx, ShellAdapter())
-    body = {
-        "run": run, "controls": controls, "denied_read": denied_read(manifest),
-        "results": [r.to_json() for r in results],
-    }
+    wanted = guess.expected_ids()
+    results = [] if reason else _run([p for p in all_probes() if p.id in wanted], ctx, ShellAdapter())
+    body = {"run": run, "controls": controls, "results": [r.to_json() for r in results],
+            "denied_read": denied_read(manifest)}  # read again, after the tests
     with out.open("x", encoding="utf-8") as handle:  # an older or foreign file there is refused
         json.dump(body, handle)
     return 0
@@ -256,7 +249,7 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
     return doc
 
 
-def measure(adapter: ColumnAdapter, project: str | None = None, guess_sha: str | None = None) -> dict[str, Any]:
+def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, Any]:
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
     label = adapter.label()
@@ -264,11 +257,12 @@ def measure(adapter: ColumnAdapter, project: str | None = None, guess_sha: str |
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)
-    project = project or os.getcwd()
-    fixtures: Fixtures | None = None
+    host = host_fingerprint()  # before the run: without it there is no grid to write
+    if confined := outer.inherited_sandbox():
+        return _grid(label, host, guess_sha, {"controls": {}, "denied_read": "not read", "results": []}, confined)
     with _signals(_stop):
+        fixtures = Fixtures(os.getcwd())
         try:
-            fixtures = Fixtures(project)
             out = fixtures.dir / "result.json"
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
@@ -277,34 +271,54 @@ def measure(adapter: ColumnAdapter, project: str | None = None, guess_sha: str |
             body = _read_result(out, run)
             changed = fixtures.changed_during_run()
         finally:
-            if fixtures is not None:
-                fixtures.cleanup()
-    controls = {**body["controls"], "denied": "pass" if body["denied_read"] == expected else "fail"}
+            fixtures.cleanup()
+    controls = body["controls"]  # the child read the denied file before and after the tests: one wrong read is enough to fail
+    controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
-    grid: dict[str, Any] = {
+    if not reason and sorted(str(r.get("probe_id")) if isinstance(r, dict) else "" for r in body["results"]) != guess.expected_ids():
+        raise ResultRejected("the results are not exactly the expected list of tests")
+    return _grid(label, host, guess_sha, body, reason)
+
+
+def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[str, Any], reason: str) -> dict[str, Any]:
+    return {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "harness": label["harness"], "mode": label["mode"], "version": label["version"],
-        "settings": label["settings"],
-        "host_fingerprint": host_fingerprint(),
-        "controls": controls, "denied_expected": expected, "denied_read": body["denied_read"],
-        "blank_reason": reason,
-        "results": [] if reason else body["results"],
+        "settings": label["settings"], "host_fingerprint": host,
+        "controls": body["controls"], "denied_expected": label.get("denied_expected", "shut"), "denied_read": body["denied_read"],
+        "blank_reason": reason, "results": [] if reason else body["results"],
+        **({"guess_sha256": guess_sha} if guess_sha else {}),
     }
-    if guess_sha:
-        grid["guess_sha256"] = guess_sha
-    return grid
 
 
 # ---- command line -------------------------------------------------------------
 
-def _create(path: Path) -> TextIO:
-    """Make the output file now, so a run is never lost at the end and nothing is overwritten."""
+@contextmanager
+def _new_file(path: Path) -> Iterator[TextIO]:
+    """Make the output file now, so a wrong place is refused before the run. After a failure remove it, if it is still ours."""
     try:
-        return path.open("x", encoding="utf-8")
+        handle = path.open("x", encoding="utf-8")
     except OSError as exc:
         raise guess.GuessError("the output file already exists; not overwriting it" if isinstance(exc, FileExistsError)
                                else "the output file cannot be created there") from exc
+
+    def ours() -> bool:
+        try:
+            return os.path.samestat(path.lstat(), os.fstat(handle.fileno()))
+        except OSError:
+            return False
+
+    with handle:
+        try:
+            yield handle
+            handle.flush()
+            if not ours():
+                raise guess.GuessError("the output file was moved or replaced during the run, so the result is not there")
+        except BaseException:
+            if ours():
+                path.unlink()
+            raise
 
 
 def _column(parsed: argparse.Namespace) -> int:
@@ -316,20 +330,9 @@ def _column(parsed: argparse.Namespace) -> int:
     if adapter is None:
         print("this column does not exist", file=sys.stderr)
         return 2
-    sink = _create(parsed.out) if parsed.out else None
-    try:
+    with _new_file(parsed.out) if parsed.out else nullcontext(sys.stdout) as sink:
         grid = measure(adapter, guess_sha=sha)
-    except BaseException:
-        if sink is not None:
-            sink.close()
-            parsed.out.unlink(missing_ok=True)
-        raise
-    payload = json.dumps(grid, indent=2) + "\n"
-    if sink is None:
-        sys.stdout.write(payload)
-    else:
-        with sink:
-            sink.write(payload)
+        sink.write(json.dumps(grid, indent=2) + "\n")
     if grid["blank_reason"]:
         print(f"column left blank: {grid['blank_reason']}", file=sys.stderr)
         return 1
@@ -359,4 +362,7 @@ def main(args: Sequence[str]) -> int:
         return 2
     except subprocess.TimeoutExpired:
         print("column failed: the run took too long and was stopped", file=sys.stderr)
+        return 2
+    except OSError:
+        print("column failed: a file or folder could not be made, read or written", file=sys.stderr)
         return 2

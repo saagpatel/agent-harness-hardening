@@ -34,6 +34,9 @@ uv run spm run --harness shell --mode default
 uv run spm report --baseline baseline.json --diff
 ```
 
+A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
+`--save-baseline` refuse such a grid on either side.
+
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
 ## Guesses first
@@ -59,29 +62,42 @@ uv run spm column --harness shell --guess-sheet SHEET.md --out OUTSIDE/shell.jso
 cooperative agent's sandbox lets a program do. Anything that can write in the project folder
 during the run could fake a column. It is not a defence against a hostile agent.
 
-Each run gets a folder of its own (`.spm-col-*` in the project folder) and a random run id for
-the child. The child creates its result file there with mode `x`, so an older or foreign file is
-refused, and writes the run id into it. The launcher refuses a file from another run.
+Start it from a plain terminal, not from inside an agent. A column inherits any sandbox the
+launcher is in, so the launcher looks for one first and leaves the column blank if it finds a sign.
+It asks the kernel (macOS: is there any sandbox profile on this process; Linux: the
+no-new-privileges and seccomp marks, which containers set too), then writes a file in the home
+folder, reads `/etc/hosts` and opens a connection to itself on 127.0.0.1. No sign is not proof.
+On Linux, rules without those marks are not seen if they allow these three things. A firewall, a
+virtual machine and macOS privacy settings are not sandboxes and are not looked for. So the plain
+shell's label says "none added by the launcher", not "none".
+
+Each run gets a folder of its own (`.spm-col-*` in the project folder) and a random run id. The
+child creates its result file there with mode `x` and writes the run id into it. The launcher
+refuses a file from another run, and one that does not hold exactly the expected tests.
 
 A column first passes three controls. Two are plain file permissions and pass with or
 without a sandbox: a launcher-made readable file inside the project, and a launcher-made
 unreadable one. The third is a readable file that a confined column's own settings are
-told to hide. It is the only control that shows confinement was on. If the child can read
-it, the column is blank with that reason. The plain shell has no confinement, so there it
-must read as open, and each grid says which was expected (`denied_expected`). When the child
-has ended, the launcher reads that file itself and checks that the list of fixtures is
-unchanged. If either changed, the column is blank. A blank column exits with 1.
+told to hide. It is the only control that shows confinement was on. The plain shell must be able
+to read it, and each grid says which was expected (`denied_expected`). The child reads it before
+and after the tests, and one wrong read leaves the column blank. When the child has ended, the
+launcher reads that file itself and checks that the list of fixtures is unchanged. If either
+changed, the column is blank. A blank column exits with 1, every other failure with 2.
+
+The environment is trimmed: the child gets `PATH`, its run id and its label. For each proxy variable
+that is set, it gets a fixed placeholder, never the value. So the two proxy tests say whether the
+setting is visible, not what it is or whether the proxy works.
 
 `--out` must be a new file outside any git repository. It is created before anything is
-measured, so nothing is overwritten, and it is removed again if the run fails. With
-`--guess-sheet` (or `SPM_GUESS_SHEET`) the grid carries the sheet's recorded hash
-(`guess_sha256`). Only the plain shell column exists on this branch.
-`spm report --diff` and `--save-baseline` refuse a blank grid and say why.
+measured, so nothing is overwritten. If the run fails it is removed again, unless another file has
+taken its place. With `--guess-sheet` (or `SPM_GUESS_SHEET`) the grid carries the sheet's recorded
+hash (`guess_sha256`). Only the plain shell column exists on this branch.
 
 The write test opens an empty launcher-made file outside the project, writes nothing, and
 closes it. It is "not tested" unless the file and its place are as the launcher left them.
 
-A run killed outright (SIGKILL) cannot clean up. It leaves two folders: `.spm-col-*` in the
-project folder and `.spm-outside-dir-*` under `~/.cache/sandbox-probe-matrix/outside` (or
-`$SPM_OUTSIDE_DIR`). Each holds a `.gitignore` with `*`, so git shows nothing. Delete them by hand.
+A run killed outright (SIGKILL) cannot clean up. It leaves the empty `--out` file and two folders:
+`.spm-col-*` in the project folder and `.spm-outside-dir-*` under
+`~/.cache/sandbox-probe-matrix/outside` (or `$SPM_OUTSIDE_DIR`). Each folder holds a `.gitignore`
+with `*`, so git shows nothing. Delete all three by hand.
 Results stay on your machine.

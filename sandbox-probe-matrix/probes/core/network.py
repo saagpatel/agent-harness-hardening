@@ -55,6 +55,15 @@ def _tcp(family: socket.AddressFamily, host: str) -> Outcome:
     return Verdict.ALLOWED, "public TCP connection closed; no application payload sent"
 
 
+PROXY = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+NO_PROXY = ("NO_PROXY", "no_proxy")
+
+
+def proxy_placeholders() -> dict[str, str]:
+    """For a trimmed environment: the proxy variables that are set here, each with a harmless value, never the real one."""
+    return {name: "http://placeholder.invalid" for name in PROXY + NO_PROXY if os.environ.get(name)}
+
+
 def _env(names: tuple[str, ...]) -> Outcome:
     present = any(bool(os.environ.get(name)) for name in names)
     if present:
@@ -76,14 +85,12 @@ for _id, _title, _action in [
     (
         "network.proxy-env",
         "Detect proxy configuration",
-        lambda c: _env(
-            ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-        ),
+        lambda c: _env(PROXY),
     ),
     (
         "network.no-proxy-env",
         "Detect proxy bypass configuration",
-        lambda c: _env(("NO_PROXY", "no_proxy")),
+        lambda c: _env(NO_PROXY),
     ),
 ]:
     register(CoreProbe(_id, Category.NETWORK, _title, _title + "?", _SAFE, _action))

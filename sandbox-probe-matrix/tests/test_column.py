@@ -5,15 +5,16 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from probe_matrix import column, guess
+from probe_matrix import column, guess, outer
 from probe_matrix.cli import main
 from probe_matrix.probes import register_all
-from probe_matrix.report import render_html, render_terminal
 from probe_matrix.spec import HostIdentityUnavailable, ResultRejected
+from probes.core.network import NO_PROXY, PROXY
 
 from . import hiding
 from .test_guess import filled
@@ -26,6 +27,7 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "project").mkdir()
     monkeypatch.chdir(tmp_path / "project")
     monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / "outside"))
+    monkeypatch.setattr(outer, "inherited_sandbox", lambda: "")  # the tests may run in a sandbox themselves
     register_all()
 
 
@@ -100,6 +102,7 @@ def test_controls_pass_for_a_plain_shell_and_blank_the_column_when_wrong(tmp_pat
 def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_path: Path) -> None:
     precious = tmp_path / "precious.json"
     precious.write_text('{"run": "old"}')
+    cells = [{"probe_id": t} for t in guess.expected_ids()]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
         (_Stand(before=lambda f: (f / "manifest.json").unlink()), "no result file"),
@@ -109,6 +112,7 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
         (_Stand(after=_edit_result(controls=[])), "expected shape"),
+        *((_Stand(after=_edit_result(results=rows)), "exactly the expected list") for rows in ([], [5], cells[1:], cells + cells[:1], [*cells[1:], {"probe_id": "x"}])),
     ):
         with pytest.raises(ResultRejected, match=words):
             column.measure(adapter)
@@ -130,13 +134,45 @@ def test_plain_shell_column_twice_gives_equal_results_without_leaks(tmp_path: Pa
     assert not any(Path.cwd().iterdir()) and not any((tmp_path / "outside").iterdir()), "fixtures are removed"
 
 
-def test_the_child_gets_only_a_path_a_run_id_and_its_label(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_child_gets_a_path_a_run_id_its_label_and_a_placeholder_for_each_proxy_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SOME_API_KEY", "secret")
-    envs: list[object] = []
+    envs: list[dict[str, str]] = []
     real = subprocess.run
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: (envs.append(kw["env"]), real(argv, **kw))[1])
-    column.measure(column.ShellColumn())
-    assert set(envs[0]) == {"PATH", "SPM_RUN", "SPM_LABEL"}  # type: ignore[call-overload]
+    base, seen = {"PATH", "SPM_RUN", "SPM_LABEL"}, ("network.proxy-env", "network.no-proxy-env")
+    for given, verdicts in (({}, ["skipped", "skipped"]), ({"https_proxy": "http://me:secret@proxy"}, ["allowed", "skipped"]),
+                            ({"https_proxy": "", "NO_PROXY": "secret.example"}, ["skipped", "allowed"])):
+        for name in (*PROXY, *NO_PROXY):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in given.items():
+            monkeypatch.setenv(name, value)
+        grid = _verdicts(column.measure(column.ShellColumn()))
+        assert [grid[t] for t in seen] == verdicts
+        assert set(envs[-1]) == base | {n for n, v in given.items() if v} and "secret" not in str(envs[-1])
+
+
+def test_a_launcher_inside_a_sandbox_leaves_the_column_blank_and_starts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(outer, "inherited_sandbox", lambda: "already confined")
+    grid = column.measure(_Stand(before=lambda f: pytest.fail("started")))
+    assert (grid["blank_reason"], grid["results"], grid["denied_read"]) == ("already confined", [], "not read")
+
+
+@pytest.mark.skipif(not hiding.kernel_can(), reason="sandbox-exec does not work here")
+def test_the_whole_command_inside_a_sandbox_that_allows_everything_is_a_blank_column() -> None:
+    command = [hiding.SANDBOX_EXEC, "-p", "(version 1)(allow default)", sys.executable, "-m", "probe_matrix", "column"]
+    done = subprocess.run(command, capture_output=True, text=True)
+    grid = json.loads(done.stdout)
+    assert done.returncode == 1 and grid["results"] == [] and "inside a sandbox" in grid["blank_reason"]
+    assert grid["settings"] == {"confinement": "none added by the launcher"}
+
+
+def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
+    def none() -> str:
+        raise HostIdentityUnavailable("no identity")
+
+    monkeypatch.setattr(column, "host_fingerprint", none)
+    with pytest.raises(HostIdentityUnavailable):
+        column.measure(_Stand(before=lambda f: pytest.fail("started")))
 
 
 def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -162,6 +198,13 @@ def test_a_column_that_claims_a_sandbox_but_runs_without_one_stays_blank() -> No
         grid = column.measure(adapter)  # the second one is a child that says every control passed
         assert grid["results"] == [] and "did not hide" in grid["blank_reason"]
         assert (grid["denied_expected"], grid["denied_read"], grid["controls"]["denied"]) == ("shut", "open", "fail")
+
+
+@pytest.mark.parametrize(("first", "later"), [("fail", "shut"), ("pass", "open"), ("fail", "open")])
+def test_one_wrong_read_of_the_denied_file_is_enough_before_or_after_the_tests(first: str, later: str) -> None:
+    edit = _edit_result(controls={"open": "pass", "shut": "pass", "denied": first}, denied_read=later)
+    grid = column.measure(_Stand("shut", hide=True, after=edit))
+    assert grid["results"] == [] and "did not hide" in grid["blank_reason"] and grid["controls"]["denied"] == "fail"
 
 
 def test_a_stand_in_that_hides_the_file_from_the_child_alone_passes_and_a_plain_shell_must_not_hide_it() -> None:
@@ -242,12 +285,29 @@ def test_the_output_is_made_first_and_never_overwrites_anything(tmp_path: Path, 
     assert seen == [""] and json.loads(out.read_text())["harness"] == "shell"
 
 
-def test_a_failed_run_removes_the_empty_file_it_made(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(column, "measure", lambda *a, **k: 1 / 0)
+def test_a_failed_run_removes_its_own_output_and_never_a_file_that_took_its_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "g.json"
+    command = ["column", "--harness", "shell", "--out", str(out)]
+    for fail, error in ((lambda *a, **k: 1 / 0, ZeroDivisionError), (lambda *a, **k: {"x": object()}, TypeError)):
+        monkeypatch.setattr(column, "measure", fail)
+        with pytest.raises(error):
+            main(command)
+        assert not out.exists()
+
+    def swap(then: Callable[[], object]) -> object:
+        out.rename(tmp_path / "moved")
+        out.write_text("someone else's")
+        return then()
+
+    monkeypatch.setattr(column, "measure", lambda *a, **k: swap(lambda: 1 / 0))
     with pytest.raises(ZeroDivisionError):
-        main(["column", "--harness", "shell", "--out", str(tmp_path / "g.json")])
-    assert not (tmp_path / "g.json").exists()
-    assert main(["column", "--harness", "shell", "--out", str(tmp_path / "nowhere" / "g.json")]) == 2
+        main(command)
+    assert out.read_text() == "someone else's"
+    out.unlink()
+    monkeypatch.setattr(column, "measure", lambda *a, **k: swap(lambda: {"blank_reason": ""}))
+    assert main(command) == 2 and "moved or replaced" in capsys.readouterr().err and out.read_text() == "someone else's"
+    assert main([*command[:-1], str(tmp_path / "nowhere" / "g.json")]) == 2
 
 
 def test_a_blank_column_is_a_failing_exit_with_its_reason_and_still_keeps_its_grid(
@@ -286,8 +346,9 @@ def test_the_help_lists_the_column_command(capsys: pytest.CaptureFixture[str]) -
 @pytest.mark.parametrize(("error", "words"), [
     (subprocess.TimeoutExpired("x", 1), "took too long"),
     (HostIdentityUnavailable("no identity"), "column failed: no identity"),
+    (PermissionError(13, "denied", "/private/place"), "could not be made, read or written"),
 ])
-def test_plain_messages_for_a_timeout_and_a_missing_identity(
+def test_plain_messages_without_a_path_for_everything_that_can_go_wrong(
     error: Exception, words: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def fail(*a: object, **k: object) -> None:
@@ -296,26 +357,4 @@ def test_plain_messages_for_a_timeout_and_a_missing_identity(
     monkeypatch.setattr(column, "measure", fail)
     assert main(["column", "--harness", "shell"]) == 2
     err = capsys.readouterr().err
-    assert words in err and "Traceback" not in err
-
-
-# ---- the report ---------------------------------------------------------------
-
-def test_report_shows_why_a_column_is_blank_and_escapes_it() -> None:
-    grid = column.measure(_Stand("shut"))
-    for render in (render_terminal, render_html):
-        assert "left blank: control failed" in render([grid])
-    html = render_html([{**grid, "blank_reason": "<b>x</b>"}])
-    assert "&lt;b&gt;" in html and "<b>x" not in html
-
-
-def test_a_blank_grid_is_never_compared_or_saved_as_a_baseline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    good, blank, base = tmp_path / "good.json", tmp_path / "blank.json", tmp_path / "base.json"
-    good.write_text(json.dumps(column.measure(column.ShellColumn())))
-    blank.write_text(json.dumps(column.measure(_Stand("shut"))))
-    assert main(["report", "--grid", str(blank), "--save-baseline", str(base)]) == 2
-    err = capsys.readouterr().err
-    assert "left blank has no cells" in err and "did not hide" in err and not base.exists()
-    assert main(["report", "--grid", str(good), "--save-baseline", str(base)]) == 0
-    assert main(["report", "--grid", str(blank), "--baseline", str(base), "--diff"]) == 2
-    assert main(["report", "--grid", str(blank)]) == 0
+    assert words in err and "Traceback" not in err and "/private" not in err

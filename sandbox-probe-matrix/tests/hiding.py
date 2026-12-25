@@ -12,7 +12,7 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 
 @functools.cache
-def _kernel_can() -> bool:
+def kernel_can() -> bool:
     try:
         return subprocess.run([SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True).returncode == 0
     except OSError:
@@ -26,7 +26,7 @@ def run_hidden(path: str | Path, argv: list[str], **kwargs: Any) -> None:
     the length of the run and put back at the end, so nobody else ever sees it changed.
     """
     kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, **kwargs}
-    if _kernel_can():
+    if kernel_can():
         rule = f'(version 1)(allow default)(deny file-read* (literal "{os.path.realpath(path)}"))'
         subprocess.run([SANDBOX_EXEC, "-p", rule, *argv], **kwargs)
         return
