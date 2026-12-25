@@ -5,14 +5,14 @@ import argparse
 from dataclasses import dataclass
 from html import escape
 import json
-import math
 from pathlib import Path
 import re
 import sys
 from typing import Any, Literal
 
 from probe_matrix.files import new_files, refuse, say
-from probe_matrix.spec import Category, SCHEMA, Verdict
+from probe_matrix.grids import check_any, read_json, timestamp
+from probe_matrix.spec import SCHEMA, Verdict
 
 Grid = dict[str, Any]
 CellKey = tuple[str, str, str]
@@ -40,57 +40,20 @@ def _token(value: Any) -> str:
     return value
 
 
-def _coerce_ts(value: Any) -> float:
-    """Accept either an epoch float/int or an ISO 8601 string (what the CLI emits)."""
-    if isinstance(value, str):
-        try:
-            value = float(value)
-        except ValueError:
-            from datetime import datetime
-
-            value = datetime.fromisoformat(value).timestamp()
-    if type(value) not in (int, float) or not math.isfinite(value):
-        raise ValueError('invalid generated_at timestamp')
-    return float(value)
-
-
 def _clean(grids: list[Grid]) -> list[Grid]:
     """Validate grid identity and discard unneeded free-text details."""
     clean: list[Grid] = []
-    seen: set[CellKey] = set()
     pairs: set[tuple[str, str]] = set()
-    for grid in grids:
-        if grid['schema'] != SCHEMA:
-            raise ValueError('unsupported grid schema')
+    for grid in map(check_any, grids):
         harness, mode = _token(grid['harness']), _token(grid['mode'])
         if (harness, mode) in pairs:
             raise ValueError('duplicate harness/mode grid')
         pairs.add((harness, mode))
-        fingerprint = grid['host_fingerprint']
-        if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{12}', fingerprint):
-            raise ValueError('invalid host fingerprint')
-        reason = grid.get('blank_reason')
-        reason = '' if reason is None else reason
-        if type(grid['results']) is not list or type(reason) is not str or (reason and grid['results']) or (reason and not reason.strip()):
-            raise ValueError('a grid needs a list of results, or a reason why it was left blank')
-        results: list[Grid] = []
-        for result in grid['results']:
-            probe_id = _token(result['probe_id'])
-            if result['harness'] != harness or result['mode'] != mode:
-                raise ValueError('cell does not match grid')
-            key = (probe_id, harness, mode)
-            if key in seen:
-                raise ValueError('duplicate cell')
-            seen.add(key)
-            results.append({'probe_id': probe_id, 'category': Category(result['category']).value,
-                            'verdict': Verdict(result['verdict']).value, 'detail': '',
-                            'harness': harness, 'mode': mode,
-                            'elapsed_ms': int(result['elapsed_ms'])})
-        clean.append({'schema': SCHEMA, 'generated_at': _coerce_ts(grid['generated_at']),
-                      'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
-                      # It is shown in a terminal, so nothing in it may steer one.
-                      'blank_reason': ''.join(c if c.isprintable() else '?' for c in ' '.join(reason.split()))[:200],
-                      'results': results})
+        results = [{**{key: result[key] for key in ('category', 'verdict', 'harness', 'mode', 'elapsed_ms')},
+                    'probe_id': _token(result['probe_id']), 'detail': ''} for result in grid['results']]
+        clean.append({'schema': SCHEMA, 'generated_at': timestamp(grid['generated_at']),
+                      'harness': harness, 'mode': mode, 'host_fingerprint': grid['host_fingerprint'],
+                      'blank_reason': grid.get('blank_reason', '')[:200], 'results': results})
     return clean
 
 
@@ -124,18 +87,8 @@ def save_baseline(grids: list[Grid], path: str | Path) -> None:
         write(text)
 
 
-def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    if len(dict(pairs)) != len(pairs):
-        raise ValueError('a file gives the same field twice')
-    return dict(pairs)
-
-
-def _read(path: str | Path) -> Any:
-    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_once)
-
-
 def load_baseline(path: str | Path) -> list[Grid]:
-    data = _read(path)
+    data = read_json(Path(path))
     if not isinstance(data, list) or not data:
         raise ValueError('baseline must be a list of grids')
     clean = _clean(data)
@@ -255,7 +208,7 @@ def render_diff_html(diff: DiffResult) -> str:
 def _load_grids(paths: list[str]) -> list[Grid]:
     grids: list[Grid] = []
     for p in paths:
-        data = _read(p)
+        data = read_json(Path(p))
         if data == []:
             raise ValueError('a file holds an empty list and no grid')
         grids.extend(data if isinstance(data, list) else [data])

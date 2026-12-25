@@ -27,7 +27,7 @@ def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name, grids in (("g", _grid()), ("dry", _grid("skipped")), ("dry2", _grid("skipped", "other")), ("unsure", _grid("error", "other")), ("far", _grid(mode="other", host="b" * 12)),
                         ("nothing", []), ("odd results", _grid(mode="other") | {"results": {}}), ("two lines", _grid(mode="other") | {"results": [], "blank_reason": "one\ntwo"}),
                         ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("odd reason", _grid(mode="other") | {"blank_reason": False}),
-                        ("spaces", _grid(mode="other") | {"results": [], "blank_reason": " \t"}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("dry list", [_grid("skipped")]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
+                        ("spaces", _grid(mode="other") | {"results": [], "blank_reason": "  "}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("dry list", [_grid("skipped")]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
         Path(name).write_text(json.dumps(grids))
     report.save_baseline([_grid("blocked")], "base")
     Path("note").write_text("mine")
@@ -179,9 +179,9 @@ def test_when_one_of_two_outputs_fails_both_are_empty(fails: str, monkeypatch: p
 
 @pytest.mark.parametrize(("args", "words"), [
     (["--save-baseline", "new", "--html", "new"], "name the same file"), (["--save-baseline", "new", "--html", "./folder/../new"], "name the same file"),
-    (["--grid", "nothing"], "empty list"), (["--grid", "odd results"], "list of results"), (["--baseline", "odd results", "--diff"], "list of grids"),
-    (["--grid", "two lines", "--save-baseline", "new"], "one two"), (["--grid", "blank with cells"], "list of results"), (["--grid", "odd reason", "--save-baseline", "new"], "list of results"),
-    (["--grid", "spaces", "--baseline", "base", "--diff"], "list of results"),
+    (["--grid", "nothing"], "empty list"), (["--grid", "odd results"], "the shape"), (["--baseline", "odd results", "--diff"], "list of grids"),
+    (["--grid", "two lines", "--save-baseline", "new"], "the shape"), (["--grid", "blank with cells"], "cells although"), (["--grid", "odd reason", "--save-baseline", "new"], "the shape"),
+    (["--grid", "spaces", "--baseline", "base", "--diff"], "the shape"),
     (["--diff", "--baseline", "other test"], "no test in common"),
     (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"), (["--baseline", "dry list", "--diff"], "every grid an answer"),
     (["--grid", "unsure", "--save-baseline", "new"], "every grid an answer"), (["--grid", "far", "--save-baseline", "new"], "different machines"),
@@ -224,11 +224,12 @@ def test_a_damaged_file_is_refused_in_one_line(option: str, fault: str, capsys: 
     assert out == "" and err.count("\n") == 1
 
 
-def test_a_reason_cannot_steer_the_terminal(capsys: pytest.CaptureFixture[str]) -> None:
-    Path("odd").write_text(json.dumps(_grid() | {"blank_reason": "x\x1b[2J\x9b31mcaf\u00e9", "results": []}))
-    assert main(["report", "--grid", "odd", "--html", "new"]) == 0
-    assert "left blank: x?[2J?31mcaf\u00e9" in capsys.readouterr().out and "x?[2J?31m" in Path("new").read_text()
-    assert main(["report", "--grid", "odd", "--save-baseline", "other"]) == 2 and "x?[2J?31m" in capsys.readouterr().err
+def test_a_reason_that_could_steer_the_terminal_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    Path("odd").write_text(json.dumps(_grid() | {"blank_reason": "x\x1b[2J", "results": []}))
+    before = _all()
+    assert main(["report", "--grid", "odd", "--html", "new"]) == 2 and _all() == before
+    out, err = capsys.readouterr()
+    assert out == "" and "the shape" in err and "\x1b" not in err
 
 
 @command_

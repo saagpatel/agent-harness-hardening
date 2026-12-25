@@ -32,8 +32,9 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from probe_matrix import guess, outer
+from probe_matrix.grids import check_grid, controls_are_whole, load_json, read_json
 from probe_matrix.process import STOPS, finished, run_in_own_group
-from probe_matrix.runner import ShellAdapter, _run, modes_for
+from probe_matrix.runner import COLUMN_MODES, ShellAdapter, _run
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
     SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, all_probes, host_fingerprint,
@@ -231,8 +232,8 @@ def blank_reason(controls: dict[str, str], expected: str = "shut") -> str:
 
 def child_main(manifest_path: Path, out: Path) -> int:
     run = os.environ.pop(RUN_ENV, "")
-    manifest = json.loads(manifest_path.read_text())
-    label = json.loads(os.environ.pop("SPM_LABEL", "{}"))
+    manifest = read_json(manifest_path)
+    label = load_json(os.environ.pop("SPM_LABEL", "{}"))
     assert_safe_environment(args=[])
     expected = label.get("denied_expected", "shut")
     controls = run_controls(manifest, expected)
@@ -255,13 +256,12 @@ def child_main(manifest_path: Path, out: Path) -> int:
 
 def _read_result(path: Path, run: str) -> dict[str, Any]:
     try:
-        doc = json.loads(path.read_text())
+        doc = read_json(path)
     except (OSError, ValueError) as exc:
-        raise ResultRejected("no result file was written") from exc
+        raise ResultRejected("no usable result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
-    shapes = {"controls": dict, "denied_read": str, "results": list}
-    if any(not isinstance(doc.get(key), kind) for key, kind in shapes.items()):
+    if set(doc) != {"run", "controls", "denied_read", "results"} or type(doc["results"]) is not list or not controls_are_whole(doc["controls"], doc["denied_read"]):
         raise ResultRejected("the result file does not have the expected shape")
     return doc
 
@@ -270,7 +270,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
     label = adapter.label()
-    if label["mode"] not in modes_for(label["harness"]):
+    if label["mode"] not in COLUMN_MODES[label["harness"]]:
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)
@@ -302,13 +302,11 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     controls = body["controls"]  # the child read the denied file before and after the tests: one wrong read is enough to fail
     controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
-    if not reason and sorted(str(r.get("probe_id")) if isinstance(r, dict) else "" for r in body["results"]) != guess.expected_ids():
-        raise ResultRejected("the results are not exactly the expected list of tests")
     return _grid(label, host, guess_sha, body, reason)
 
 
 def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[str, Any], reason: str) -> dict[str, Any]:
-    return {
+    return check_grid({
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "harness": label["harness"], "mode": label["mode"], "version": label["version"],
@@ -316,7 +314,7 @@ def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[st
         "controls": body["controls"], "denied_expected": label.get("denied_expected", "shut"), "denied_read": body["denied_read"],
         "blank_reason": reason, "results": [] if reason else body["results"],
         **({"guess_sha256": guess_sha} if guess_sha else {}),
-    }
+    })
 
 
 # ---- command line -------------------------------------------------------------

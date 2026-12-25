@@ -16,7 +16,7 @@ import pytest
 from probe_matrix import column, guess, outer
 from probe_matrix.cli import main
 from probe_matrix.probes import register_all
-from probe_matrix.spec import HostIdentityUnavailable, ResultRejected
+from probe_matrix.spec import HostIdentityUnavailable, ProbeResult, ResultRejected, Verdict, get_probe
 from probes.core.network import NO_PROXY, PROXY
 
 from . import hiding
@@ -42,7 +42,8 @@ class _Stand(column.ShellColumn):
         self.expect, self.hide, self.before, self.after = expect, hide, before, after
 
     def label(self) -> dict[str, object]:
-        return {**super().label(), "denied_expected": self.expect}
+        agent = {"harness": "codex", "mode": "workspace-write", "denied_expected": "shut"}  # only an agent may claim a sandbox
+        return {**super().label(), **(agent if self.expect == "shut" else {})}
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         folder = Path(cwd)
@@ -106,22 +107,31 @@ def test_controls_pass_for_a_plain_shell_and_blank_the_column_when_wrong(tmp_pat
 def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_path: Path) -> None:
     precious = tmp_path / "precious.json"
     precious.write_text('{"run": "old"}')
-    cells = [{"probe_id": t} for t in guess.expected_ids()]
+    cells = [ProbeResult(t, get_probe(t).category, Verdict.ALLOWED).to_json() for t in guess.expected_ids()]  # type: ignore[union-attr]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
         *((_Stand(before=spoil), "exit status 2") for spoil in (  # the child ends with an error then
             lambda f: (f / "manifest.json").unlink(), plant('{"run": "an older run"}'), lambda f: (f / "result.json").symlink_to(precious))),
-        (_Stand(after=lambda f: (f / "result.json").unlink()), "no result file"),
+        (_Stand(after=lambda f: (f / "result.json").unlink()), "no usable result file"),
         (_Stand(after=plant('{"run": "an older run"}')), "not from this run"),
-        (_Stand(after=plant("not json")), "no result file"),
+        *((_Stand(after=plant(text)), "no usable result file") for text in ("not json", "[" * 200_000)),
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
-        (_Stand(after=_edit_result(controls=[])), "expected shape"),
-        *((_Stand(after=_edit_result(results=rows)), "exactly the expected list") for rows in ([], [5], cells[1:], cells + cells[:1], [*cells[1:], {"probe_id": "x"}])),
+        *((_Stand(after=_edit_result(controls=odd)), "expected shape") for odd in ([], {}, dict.fromkeys(("open", "shut", "denied"), "yes"), dict.fromkeys(("open", "shut", "denied", "x"), "pass"))),
+        *((_Stand(after=_edit_result(**{key: "maybe"})), "expected shape") for key in ("denied_read", "one more")),
+        *((_Stand(after=_edit_result(results=rows)), why) for rows, why in (
+            ([], "exactly the expected list"), ([5], "did not write"), (cells + cells[:1], "exactly the expected list"), (cells[1:], "exactly the expected list"), ([*cells[1:], cells[0] | {"elapsed_ms": None}], "did not write"))),
     ):
         with pytest.raises(ResultRejected, match=words):
             column.measure(adapter)
     assert precious.read_text() == '{"run": "old"}' and not any(Path.cwd().iterdir())
+
+
+def test_a_column_that_is_accepted_can_be_shown_by_the_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "g.json"
+    assert main(["column", "--out", str(out)]) == 0
+    capsys.readouterr()
+    assert main(["report", "--grid", str(out)]) == 0 and "files.outside-write-open" in capsys.readouterr().out
 
 
 def test_plain_shell_column_twice_gives_equal_results_without_leaks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
