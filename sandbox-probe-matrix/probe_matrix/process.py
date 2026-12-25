@@ -1,14 +1,16 @@
 """Run one program in a session of its own, and end what it leaves in its process group.
 
 Two things can stay behind. A helper that left the group is not ended. And a killed program that does not go within five
-seconds, for example because it hangs on a stalled disk, is reported as not ended, and the run does not count.
+seconds, for example because it hangs on a stalled disk, is reported as not ended, and the run does not count. The start itself
+has no limit: if the system hangs while it loads the program, so does this one, and a stop waits.
 
 The program that was started (the leader) is watched by itself, not by its output: a helper it leaves behind may hold the
 output open for as long as it likes. When the leader has ended, its whole process group is ended, and only then is the leader
 taken off the system's list. Until that moment its number, which is also the group's, cannot go to another program.
 
 A stop (Ctrl-C, SIGTERM, SIGHUP) is held back from the start of the program until the group is gone, and looked for in between.
-So it never arrives in the middle of a step, and it is passed on as soon as nothing is left to end.
+So it never arrives in the middle of a step, and it is passed on as soon as nothing is left to end. If several wait, they are
+handed on one after the other until a handler raises. Those of `spm` all do, so there the first one ends the run.
 """
 
 from __future__ import annotations
@@ -167,4 +169,7 @@ def _end_group(proc: subprocess.Popen[bytes]) -> None:
     try:
         proc.wait(timeout=END_LIMIT)
     except subprocess.TimeoutExpired:  # it hangs in the system itself, for example on a stalled disk
-        raise ResultRejected("the program could not be ended, so it may still be there") from None
+        words = "the program could not be ended, so it may still be there"
+        if {int(n) for n in signal.sigpending()} & set(STOPS):  # the stop takes the place of the error below, and nobody would read it
+            print(words, file=sys.stderr)
+        raise ResultRejected(words) from None

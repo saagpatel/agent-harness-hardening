@@ -1,6 +1,7 @@
 """Offline presentation and comparison of probe-matrix grids."""
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from html import escape
 import json
@@ -9,7 +10,7 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.files import Refused, check_free, save_over, target_for, write_new
+from probe_matrix.files import check_free, same_place, say, write_new
 from probe_matrix.grids import check_any, read_json, timestamp
 from probe_matrix.spec import SCHEMA, Verdict
 
@@ -54,20 +55,6 @@ def _clean(grids: list[Grid]) -> list[Grid]:
                       'harness': harness, 'mode': mode, 'host_fingerprint': grid['host_fingerprint'],
                       'blank_reason': grid.get('blank_reason', '')[:200], 'results': results})
     return clean
-
-
-def save_baseline(grids: list[Grid], path: str | Path) -> None:
-    Path(path).write_text(json.dumps(_clean(grids), indent=2, allow_nan=False) + '\n', encoding='utf-8')
-
-
-def _is_baseline(path: str) -> bool:
-    """Only a file that holds what a baseline holds, and nothing more, may be replaced: a list of whole grids or columns is
-    a measurement. Baselines of older versions have no `blank_reason`."""
-    try:
-        saved = read_json(Path(path))
-        return [{'blank_reason': '', **grid} for grid in saved] == load_baseline(path)
-    except (ValueError, TypeError):
-        return False
 
 
 def load_baseline(path: str | Path) -> list[Grid]:
@@ -194,21 +181,31 @@ def _load_grids(paths: list[str]) -> list[Grid]:
     return grids
 
 
-def _aliases_any(target: str, others: list[str]) -> bool:
-    """True if `target` resolves to the same file as any of `others` (following
-    symlinks/hard links where the paths exist)."""
-    import os
+class Refused(ValueError):
+    """The request itself cannot be done. The text says why."""
 
-    def key(path: str):
-        real = os.path.realpath(path)
-        try:
-            st = os.fstat(0) if path == '/dev/stdin' else os.stat(path)  # on macOS that name is a device, not the file
-            return (st.st_dev, st.st_ino)  # same inode = same file (hard link/symlink)
-        except OSError:
-            return ("path", real)
 
-    tk = key(target)
-    return any(key(o) == tk for o in others)
+def _prepare(parsed: argparse.Namespace) -> tuple[str, str, str]:
+    """Read and check everything, and give the three outputs: terminal, page, baseline. Nothing is written here."""
+    grids = _load_grids(parsed.grid or ['/dev/stdin'])
+    clean = _clean(grids)
+    previous = load_baseline(parsed.baseline) if parsed.baseline is not None else None
+    for grid in [*clean, *(previous or [])] if previous is not None or parsed.save_baseline is not None else []:
+        if grid['blank_reason']:
+            raise Refused(f"a column left blank has no cells to compare or save ({grid['blank_reason']})")
+    if previous is not None:
+        diff = diff_against_baseline(grids, previous)  # may raise (cross-host)
+        terminal_out, html_out = render_diff_terminal(diff), render_diff_html(diff)
+    else:
+        terminal_out, html_out = render_terminal(grids), render_html(grids)
+    if parsed.save_baseline is None:
+        return terminal_out, html_out, ''
+    answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
+    if not clean or any(not answers & {row['verdict'] for row in grid['results']} for grid in clean):
+        raise Refused('a baseline needs a grid, and every grid an answer (allowed or blocked), so nothing is saved')
+    if len({grid['host_fingerprint'] for grid in clean}) > 1:
+        raise Refused('the grids are from different machines, and such a baseline could never be compared; nothing is saved')
+    return terminal_out, html_out, json.dumps(clean, indent=2, allow_nan=False) + '\n'
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,86 +214,45 @@ def main(argv: list[str] | None = None) -> int:
     Render one or more run grids as a terminal table and/or HTML, optionally
     saving a baseline or diffing against one (flipped-open cells shown red).
     """
-    import argparse
-
     parser = argparse.ArgumentParser(prog='spm report')
     parser.add_argument('--grid', action='append', default=[], metavar='FILE',
                         help='a run grid JSON (repeatable); omit to read one from stdin')
     parser.add_argument('--baseline', metavar='FILE', help='baseline grid(s) to compare against')
     parser.add_argument('--diff', action='store_true', help='show the diff vs the baseline')
-    parser.add_argument('--save-baseline', metavar='FILE', help='save the given grids as a baseline; replaces only a baseline')
+    parser.add_argument('--save-baseline', metavar='FILE', help='save the given grids as a baseline: a new file, an existing one is never overwritten')
     parser.add_argument('--html', metavar='FILE', help='also write a static HTML report: a new file, an existing one is never overwritten')
     parsed = parser.parse_args(argv)
 
-    try:
-        grids = _load_grids(parsed.grid or ['/dev/stdin'])
-        _clean(grids)
-    except (ValueError, OSError) as exc:
-        print('report: ' + ('a grid file cannot be read' if isinstance(exc, OSError) else f'a grid cannot be used: {exc}'), file=sys.stderr)
+    if parsed.diff and parsed.baseline is None:
+        print('--diff requires --baseline FILE', file=sys.stderr)
         return 2
-
-    # Compute EVERYTHING (comparison + rendered output) before writing any
-    # baseline, so --baseline and --save-baseline may name the same file: a
-    # cross-host or load failure raises here, leaving the existing baseline intact.
-    previous = None
-    if parsed.diff or parsed.baseline:
-        if not parsed.baseline:
-            print('--diff requires --baseline FILE', file=sys.stderr)
-            return 2
-        try:
-            previous = load_baseline(parsed.baseline)
-        except (ValueError, OSError) as exc:
-            print('report: ' + ('the baseline cannot be read' if isinstance(exc, OSError) else f'the baseline cannot be used: {exc}'), file=sys.stderr)
-            return 2
-    for grid in [*grids, *(previous or [])] if previous is not None or parsed.save_baseline else []:
-        if grid.get('blank_reason'):
-            print(f"report: a column left blank has no cells to compare or save ({str(grid['blank_reason'])[:200]})", file=sys.stderr)
-            return 2
-
     try:
-        if previous is not None:
-            diff = diff_against_baseline(grids, previous)  # may raise (cross-host)
-            terminal_out = render_diff_terminal(diff)
-            html_out = render_diff_html(diff) if parsed.html else None
-        else:
-            terminal_out = render_terminal(grids)
-            html_out = render_html(grids) if parsed.html else None
-    except ValueError as exc:
-        # Comparison failed before any baseline was written: the existing baseline
-        # is left intact.
-        print(f'report: {exc}', file=sys.stderr)
-        return 2
-
-    # Every place is looked at before anything is written. A page needs a free place. A baseline may replace a baseline,
-    # but never a grid that is read here (directly, through a link, or as the file behind stdin).
-    try:
-        target = None
-        if parsed.save_baseline:
-            answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
-            if not grids or any(not answers & {row['verdict'] for row in grid['results']} for grid in grids):
-                raise Refused('a baseline needs a grid, and every grid an answer (allowed or blocked), so nothing is saved')
-            if len(set(_fingerprints(grids).values())) > 1:
-                raise Refused('the grids are from different machines, and such a baseline could never be compared; nothing is saved')
-            if _aliases_any(parsed.save_baseline, [*parsed.grid, '/dev/stdin']):
-                raise Refused('--save-baseline would replace a grid that is read here; refusing')
-            target = target_for(parsed.save_baseline, _is_baseline)
-        if parsed.html:
-            check_free(parsed.html)
-            if target and _aliases_any(parsed.html, [target.path]):
-                raise Refused('--html and --save-baseline name the same file; refusing')
-
-        # Deliver ALL requested output (stdout and HTML) and flush it BEFORE the baseline. If any write fails,
-        # the old baseline is still there, so a retry still sees the unreported regression.
-        payload = json.dumps(_clean(grids), indent=2, allow_nan=False) + '\n' if target else ''
-        sys.stdout.write(terminal_out + '\n')
-        sys.stdout.flush()
-        if html_out is not None and parsed.html:
-            write_new(parsed.html, html_out)
-        if target:
-            save_over(target, payload)
+        terminal_out, html_out, baseline_out = _prepare(parsed)
     except Refused as exc:
         print(f'report: {exc}', file=sys.stderr)
         return 2
+    except OSError:
+        print('report: a grid or baseline file cannot be read', file=sys.stderr)
+        return 2
+    except (ValueError, LookupError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        why = f': {exc}' if isinstance(exc, ValueError) else ''
+        print(f'report: a grid or baseline cannot be used{why}', file=sys.stderr)
+        return 2
+
+    # Both places are looked at before anything is written. Then ALL requested output is delivered and flushed BEFORE
+    # the baseline, so if a write fails there is no new baseline that would hide an unreported regression.
+    places = [place for place in (parsed.html, parsed.save_baseline) if place is not None]
+    try:
+        for place in places:
+            check_free(place)
+        if len(places) == 2 and same_place(*places):
+            print('report: --html and --save-baseline name the same file; refusing', file=sys.stderr)
+            return 2
+        say(terminal_out + '\n')
+        if parsed.html is not None:
+            write_new(parsed.html, html_out)
+        if parsed.save_baseline is not None:
+            write_new(parsed.save_baseline, baseline_out, 0o600)
     except FileExistsError:
         print('report: an output file already exists; not overwriting it', file=sys.stderr)
         return 2
