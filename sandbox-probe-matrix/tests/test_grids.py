@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 from probe_matrix import guess
 from probe_matrix.cli import main
-from probe_matrix.grids import PASSED, check_grid, load_json
+from probe_matrix.grids import PASSED, SIZE_LIMIT, check_any, check_grid, load_json
 from probe_matrix.spec import SCHEMA, ProbeResult, ResultRejected, Verdict, get_probe
 
 
@@ -23,11 +25,16 @@ def whole(harness: str = "shell", mode: str = "default", **verdicts: str) -> dic
             "host_fingerprint": "a" * 12, "controls": dict(PASSED), "denied_expected": door, "denied_read": door, "blank_reason": "", "results": rows}
 
 
+def compact(grid: dict[str, Any], rows: int = 1) -> dict[str, Any]:
+    """The simpler format of `spm run` and of a baseline."""
+    return {key: grid[key] for key in ("schema", "generated_at", "harness", "mode", "host_fingerprint")} | {"results": grid["results"][:rows]}
+
+
 def blank(grid: dict[str, Any], reason: str = "a reason") -> dict[str, Any]:
     return grid | {"blank_reason": reason, "results": []}
 
 
-@pytest.mark.parametrize("text", ['{"a": 1, "a": 1}', '[{"b": {"a": 1, "a": 2}}]', "NaN", "[Infinity]", "[-Infinity]", "[" * 200_000, b"\xff", b'"\xff"', "", "{"])
+@pytest.mark.parametrize("text", ['{"a": 1, "a": 1}', '[{"b": {"a": 1, "a": 2}}]', "NaN", "[Infinity]", "[-Infinity]", "1e309", '{"a": [-1e309]}', "[" * 200_000, b"\xff", b'"\xff"', "", "{"])
 def test_json_that_python_would_take_or_choke_on_is_a_value_error(text: str | bytes) -> None:
     with pytest.raises(ValueError):
         load_json(text)
@@ -37,7 +44,7 @@ def test_json_that_python_would_take_or_choke_on_is_a_value_error(text: str | by
 def test_a_whole_grid_is_accepted_and_every_report_can_show_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for number, grid in enumerate((whole(), whole("codex", "workspace-write") | {"guess_sha256": "0" * 64}, blank(whole()),
                                    blank(whole()) | {"controls": {}, "denied_read": "not read"}, blank(whole()) | {"controls": PASSED | {"shut": "fail"}})):
-        assert check_grid(grid) is grid
+        assert check_grid(grid) is grid and check_any(grid) is grid
         path = tmp_path / f"{number}.json"
         path.write_text(json.dumps(grid))
         assert main(["report", "--grid", str(path), "--html", str(tmp_path / "r.html")]) == 0 and str(grid["harness"]) in capsys.readouterr().out
@@ -65,7 +72,7 @@ def test_a_row_with_one_odd_field_is_refused_by_the_check_and_by_the_report(tmp_
     {"controls": PASSED | {"shut": "fail"}}, {"controls": PASSED | {"x": "pass"}}, {"denied_expected": "x", "denied_read": "x"}, {"denied_read": "shut"}, {"denied_read": "error"},
     {"blank_reason": None}, {"blank_reason": "a reason"}, {"blank_reason": "a\nb", "results": []}, {"results": []}, {"results": {}}, {"results": [5]},
     {"blank_reason": "a reason", "results": [], "controls": {}}, {"blank_reason": "a reason", "results": [], "denied_read": "x"},
-    {"guess_sha256": None}, {"guess_sha256": "0" * 63}, {"one more": 1},
+    {"guess_sha256": None}, {"guess_sha256": "0" * 63}, {"guess_sha256": int("1" * 64)}, {"one more": 1},
 ])
 def test_a_grid_with_one_odd_field_is_refused(change: dict[str, object]) -> None:
     with pytest.raises(ResultRejected):
@@ -77,22 +84,57 @@ def test_a_missing_field_a_second_cell_deep_settings_and_no_grid_at_all_are_refu
     for _ in range(100_000):
         deep = {"a": deep}
     grid = whole()
-    for odd in (*({k: v for k, v in grid.items() if k != name} for name in grid), grid | {"results": grid["results"] + grid["results"][:1]}, grid | {"settings": deep}, [], None):
+    for odd in (*({k: v for k, v in grid.items() if k != name} for name in grid), grid | {"results": grid["results"] + grid["results"][:1]}, grid | {"results": grid["results"][1:]}, grid | {"results": grid["results"][:1]}, grid | {"settings": deep}, [], None):
         with pytest.raises(ResultRejected):
             check_grid(odd)
 
 
-@pytest.mark.parametrize("text", ["[1]", "5", "{}", '{"results": 5}', "{", '{"schema": "spm/v1", "schema": "spm/v1"}'])
-def test_the_report_refuses_what_is_no_grid_in_words(tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str) -> None:
-    (tmp_path / "odd").write_text(text)
-    (tmp_path / "good").write_text(json.dumps(whole()))
-    for args in (["--grid", "odd"], ["--grid", "missing"], ["--grid", "good", "--baseline", "odd"], ["--grid", "good", "--baseline", "missing"]):
-        assert main(["report", *(str(tmp_path / a) if not a.startswith("--") else a for a in args)]) == 2
-        assert "report: " in capsys.readouterr().err
+HUGE = 10 ** 512
+ODD: dict[str, Any] = {
+    "empty file": "", "no object": "[1]", "a number": "5", "empty object": "{}", "half": "{", "twice a key": '{"schema": "spm/v1", "schema": "spm/v1"}', "empty list": "[]",
+    "list in a list": [[None]], "a failed control": lambda: whole() | {"controls": PASSED | {"denied": "fail"}}, "a control too few": lambda: whole() | {"controls": {}},
+    "a column without its controls": lambda: {k: v for k, v in whole().items() if k != "controls"}, "a column without a row": lambda: whole() | {"results": whole()["results"][1:]},
+    "a column with one row": lambda: whole() | {"results": whole()["results"][:1]}, "too late": lambda: compact(whole()) | {"generated_at": HUGE},
+    "a time that is no time": lambda: compact(whole()) | {"generated_at": True},
+    "no cells": lambda: compact(whole(), 0), "a cell twice": lambda: compact(whole()) | {"results": whole()["results"][:1] * 2}, "blank with a cell": lambda: compact(whole()) | {"blank_reason": "x"},
+    "one grid twice": lambda: [compact(whole())] * 2, "another schema": lambda: compact(whole()) | {"schema": "spm/v0"}, "far too large": " " * (SIZE_LIMIT + 1),
+    "an odd reason": lambda: compact(whole(), 0) | {"blank_reason": "\x1b[2J"}, "an odd host": lambda: compact(whole()) | {"host_fingerprint": "a" * 13},
+}
 
 
-def test_a_record_that_is_nested_too_deeply_is_refused_in_words(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ODD)
+def test_no_entrance_of_the_report_takes_an_odd_file_and_nothing_on_the_disk_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    odd = ODD[name]() if callable(ODD[name]) else ODD[name]
+    monkeypatch.chdir(tmp_path)
+    Path("odd").write_text(odd if isinstance(odd, str) else json.dumps(odd))
+    Path("good").write_text(json.dumps(compact(whole())))
+    assert main(["report", "--grid", "good", "--save-baseline", "base"]) == 0
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    save = ["--save-baseline", "base", "--html", "page.html"]
+    for args in (["--grid", "odd"], ["--grid", "good", "--grid", "odd"], ["--grid", "odd", "--baseline", "base", "--diff"], ["--grid", "good", "--baseline", "odd", "--diff"],
+                 ["--grid", "missing"], ["--grid", "good", "--baseline", "missing"], ["--grid", "good", "--diff"]):
+        capsys.readouterr()
+        assert main(["report", *args, *save]) == 2, args
+        out, err = capsys.readouterr()
+        assert out == "" and err and "Traceback" not in err
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", *save], input=Path("odd").read_bytes(), capture_output=True)
+    assert done.returncode == 2 and b"Traceback" not in done.stderr and {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_both_formats_and_a_baseline_go_through_the_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name, grid in (("column", whole()), ("compact", compact(whole())), ("number", compact(whole()) | {"generated_at": 1.5}), ("list", [compact(whole()), whole("codex", "workspace-write")])):
+        Path(name).write_text(json.dumps(grid))
+        assert main(["report", "--grid", name, "--save-baseline", "base"]) == 0
+        assert main(["report", "--grid", name, "--baseline", "base", "--diff"]) == main(["report", "--grid", "base"]) == 0
+
+
+def test_a_record_that_is_no_plain_json_is_refused_in_words(tmp_path: Path) -> None:
     (tmp_path / "sheet").write_text("x")
-    guess.record_path(tmp_path / "sheet").write_text("[" * 200_000)
-    with pytest.raises(guess.GuessError, match="cannot be read"):
-        guess.require_recorded_guess(tmp_path / "sheet")
+    for text in ("[" * 200_000, '{"format": "x", "format": "y"}', "", " " * (SIZE_LIMIT + 1)):
+        guess.record_path(tmp_path / "sheet").write_text(text)
+        with pytest.raises(guess.GuessError, match="cannot be read"):
+            guess.require_recorded_guess(tmp_path / "sheet")

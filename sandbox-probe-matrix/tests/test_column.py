@@ -118,7 +118,7 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
         *((_Stand(after=_edit_result(controls=odd)), "expected shape") for odd in ([], {}, dict.fromkeys(("open", "shut", "denied"), "yes"), dict.fromkeys(("open", "shut", "denied", "x"), "pass"))),
         *((_Stand(after=_edit_result(**{key: "maybe"})), "expected shape") for key in ("denied_read", "one more")),
         *((_Stand(after=_edit_result(results=rows)), why) for rows, why in (
-            ([], "no cells"), ([5], "did not write"), (cells + cells[:1], "two for one"), (cells[1:], "exactly the expected list"), ([*cells[1:], cells[0] | {"elapsed_ms": None}], "did not write"))),
+            ([], "exactly the expected list"), ([5], "did not write"), (cells + cells[:1], "exactly the expected list"), (cells[1:], "exactly the expected list"), ([*cells[1:], cells[0] | {"elapsed_ms": None}], "did not write"))),
     ):
         with pytest.raises(ResultRejected, match=words):
             column.measure(adapter)

@@ -122,16 +122,28 @@ def test_a_stop_at_any_moment_is_passed_on_after_everything_is_ended(tmp_path: P
         signal.signal(number, before)
 
 
-def test_a_handler_that_raises_nothing_still_ends_the_run_and_an_ignored_stop_does_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _at_the_mask(patch: pytest.MonkeyPatch, stop: Callable[[], None]) -> None:
+    """After the last look, just before the mask is put back."""
+    real = signal.pthread_sigmask
+    patch.setattr(signal, "pthread_sigmask", lambda how, which: (stop() if how == signal.SIG_SETMASK else None, real(how, which))[1])
+
+
+@pytest.mark.parametrize("moment", [_at_start, _at_cleanup, _at_reaping, _at_the_mask])
+def test_a_handler_that_raises_nothing_still_ends_the_run_and_an_ignored_stop_does_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: Any) -> None:
     monkeypatch.chdir(tmp_path)
-    _at_start(monkeypatch, lambda: os.kill(os.getpid(), signal.SIGHUP))
-    before = signal.signal(signal.SIGHUP, lambda *_: None)
+    moment(monkeypatch, lambda: os.kill(os.getpid(), signal.SIGHUP))
+    called: list[int] = []
+
+    def mine(number: int, _frame: FrameType | None) -> None:
+        called.append(number)
+
+    before = signal.signal(signal.SIGHUP, mine)
     try:
         with pytest.raises(SystemExit) as stopped:
-            _run(HELPER + "time.sleep(60)", tmp_path)
-        assert stopped.value.code == 129
+            _run(HELPER + ("time.sleep(60)" if moment is _at_start else "print('done')"), tmp_path)
+        assert stopped.value.code == 129 and called == [signal.SIGHUP] and signal.getsignal(signal.SIGHUP) is mine and _gone(tmp_path / "pid")
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        assert _run("print('done')", tmp_path) == (0, b"done\n")
+        assert _run(HELPER + "print('done')", tmp_path) == (0, b"done\n")
     finally:
         signal.signal(signal.SIGHUP, before)
 

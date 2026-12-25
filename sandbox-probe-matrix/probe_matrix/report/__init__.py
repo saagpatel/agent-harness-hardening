@@ -9,8 +9,8 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.grids import load_json, row_is_whole
-from probe_matrix.spec import Category, SCHEMA, Verdict
+from probe_matrix.grids import check_any, read_json, timestamp
+from probe_matrix.spec import SCHEMA, Verdict
 
 Grid = dict[str, Any]
 CellKey = tuple[str, str, str]
@@ -38,55 +38,20 @@ def _token(value: Any) -> str:
     return value
 
 
-def _coerce_ts(value: Any) -> float:
-    """Accept either an epoch float/int or an ISO 8601 string (what the CLI emits)."""
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            from datetime import datetime
-
-            return datetime.fromisoformat(value).timestamp()
-    raise ValueError('invalid generated_at timestamp')
-
-
 def _clean(grids: list[Grid]) -> list[Grid]:
     """Validate grid identity and discard unneeded free-text details."""
     clean: list[Grid] = []
-    seen: set[CellKey] = set()
     pairs: set[tuple[str, str]] = set()
-    for grid in grids:
-        if not isinstance(grid, dict) or not {'harness', 'mode', 'host_fingerprint', 'generated_at', 'results'} <= set(grid) or not isinstance(grid['results'], list):
-            raise ValueError('not a grid')
-        if not str.isprintable(str(grid.get('blank_reason') or '')):
-            raise ValueError('a blank reason with characters that cannot be shown')
-        if grid.get('schema') != SCHEMA:
-            raise ValueError('unsupported grid schema')
+    for grid in map(check_any, grids):
         harness, mode = _token(grid['harness']), _token(grid['mode'])
         if (harness, mode) in pairs:
             raise ValueError('duplicate harness/mode grid')
         pairs.add((harness, mode))
-        fingerprint = grid['host_fingerprint']
-        if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{12}', fingerprint):
-            raise ValueError('invalid host fingerprint')
-        results: list[Grid] = []
-        for result in grid['results']:
-            if not row_is_whole(result, harness, mode):
-                raise ValueError('a cell is not whole or does not match its grid')
-            probe_id = _token(result['probe_id'])
-            key = (probe_id, harness, mode)
-            if key in seen:
-                raise ValueError('duplicate cell')
-            seen.add(key)
-            results.append({'probe_id': probe_id, 'category': Category(result['category']).value,
-                            'verdict': Verdict(result['verdict']).value, 'detail': '',
-                            'harness': harness, 'mode': mode,
-                            'elapsed_ms': result['elapsed_ms']})
-        clean.append({'schema': SCHEMA, 'generated_at': _coerce_ts(grid['generated_at']),
-                      'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
-                      'blank_reason': str(grid.get('blank_reason') or '')[:200], 'results': results})
+        results = [{**{key: result[key] for key in ('category', 'verdict', 'harness', 'mode', 'elapsed_ms')},
+                    'probe_id': _token(result['probe_id']), 'detail': ''} for result in grid['results']]
+        clean.append({'schema': SCHEMA, 'generated_at': timestamp(grid['generated_at']),
+                      'harness': harness, 'mode': mode, 'host_fingerprint': grid['host_fingerprint'],
+                      'blank_reason': grid.get('blank_reason', '')[:200], 'results': results})
     return clean
 
 
@@ -117,8 +82,8 @@ def _atomic_save_baseline(grids: list[Grid], path: str | Path) -> None:
 
 
 def load_baseline(path: str | Path) -> list[Grid]:
-    data = load_json(Path(path).read_bytes())
-    if not isinstance(data, list):
+    data = read_json(Path(path))
+    if not isinstance(data, list) or not data:
         raise ValueError('baseline must be a list of grids')
     return _clean(data)
 
@@ -234,7 +199,9 @@ def render_diff_html(diff: DiffResult) -> str:
 def _load_grids(paths: list[str]) -> list[Grid]:
     grids: list[Grid] = []
     for p in paths:
-        data = load_json(Path(p).read_bytes())
+        data = read_json(Path(p))
+        if data == []:
+            raise ValueError('an empty list holds no grid')
         grids.extend(data if isinstance(data, list) else [data])
     return grids
 
