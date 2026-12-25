@@ -88,7 +88,9 @@ def _clean(grids: list[Grid]) -> list[Grid]:
                             'elapsed_ms': int(result['elapsed_ms'])})
         clean.append({'schema': SCHEMA, 'generated_at': _coerce_ts(grid['generated_at']),
                       'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
-                      'blank_reason': ' '.join(reason.split())[:200], 'results': results})
+                      # It is shown in a terminal, so nothing in it may steer one.
+                      'blank_reason': ''.join(c if c.isprintable() else '?' for c in ' '.join(reason.split()))[:200],
+                      'results': results})
     return clean
 
 
@@ -96,13 +98,20 @@ class Refused(ValueError):
     """The request itself cannot be done. The text says why."""
 
 
+def _answered(clean: list[Grid]) -> None:
+    """Refused if nothing was measured in one of the grids: a comparison with it would only look like a good result."""
+    answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
+    if any(not grid['blank_reason'] and not answers & {row['verdict'] for row in grid['results']} for grid in clean):
+        raise Refused('a baseline needs in every grid an answer (allowed or blocked)')
+
+
 def _baseline(clean: list[Grid]) -> str:
     """The text of a baseline, or Refused for grids that a later run could not be compared with."""
     if any(grid['blank_reason'] for grid in clean):
         raise Refused('a column left blank has no cells to save')
-    answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
-    if not clean or any(not answers & {row['verdict'] for row in grid['results']} for grid in clean):
-        raise Refused('a baseline needs a grid, and every grid an answer (allowed or blocked), so nothing is saved')
+    if not clean:
+        raise Refused('a baseline needs a grid')
+    _answered(clean)
     if len({grid['host_fingerprint'] for grid in clean}) > 1:
         raise Refused('the grids are from different machines, and such a baseline could never be compared; nothing is saved')
     return json.dumps(clean, indent=2, allow_nan=False) + '\n'
@@ -115,11 +124,23 @@ def save_baseline(grids: list[Grid], path: str | Path) -> None:
         write(text)
 
 
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError('a file gives the same field twice')
+    return dict(pairs)
+
+
+def _read(path: str | Path) -> Any:
+    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_once)
+
+
 def load_baseline(path: str | Path) -> list[Grid]:
-    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    data = _read(path)
     if not isinstance(data, list) or not data:
         raise ValueError('baseline must be a list of grids')
-    return _clean(data)
+    clean = _clean(data)
+    _answered(clean)
+    return clean
 
 
 def _cells(grids: list[Grid]) -> dict[CellKey, Verdict]:
@@ -234,7 +255,7 @@ def render_diff_html(diff: DiffResult) -> str:
 def _load_grids(paths: list[str]) -> list[Grid]:
     grids: list[Grid] = []
     for p in paths:
-        data = json.loads(Path(p).read_text(encoding='utf-8'))
+        data = _read(p)
         if data == []:
             raise ValueError('a file holds an empty list and no grid')
         grids.extend(data if isinstance(data, list) else [data])

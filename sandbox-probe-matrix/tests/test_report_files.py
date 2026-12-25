@@ -27,7 +27,7 @@ def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name, grids in (("g", _grid()), ("dry", _grid("skipped")), ("dry2", _grid("skipped", "other")), ("unsure", _grid("error", "other")), ("far", _grid(mode="other", host="b" * 12)),
                         ("nothing", []), ("odd results", _grid(mode="other") | {"results": {}}), ("two lines", _grid(mode="other") | {"results": [], "blank_reason": "one\ntwo"}),
                         ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("odd reason", _grid(mode="other") | {"blank_reason": False}),
-                        ("spaces", _grid(mode="other") | {"results": [], "blank_reason": " \t"}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
+                        ("spaces", _grid(mode="other") | {"results": [], "blank_reason": " \t"}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("dry list", [_grid("skipped")]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
         Path(name).write_text(json.dumps(grids))
     report.save_baseline([_grid("blocked")], "base")
     Path("note").write_text("mine")
@@ -183,7 +183,7 @@ def test_when_one_of_two_outputs_fails_both_are_empty(fails: str, monkeypatch: p
     (["--grid", "two lines", "--save-baseline", "new"], "one two"), (["--grid", "blank with cells"], "list of results"), (["--grid", "odd reason", "--save-baseline", "new"], "list of results"),
     (["--grid", "spaces", "--baseline", "base", "--diff"], "list of results"),
     (["--diff", "--baseline", "other test"], "no test in common"),
-    (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"),
+    (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"), (["--baseline", "dry list", "--diff"], "every grid an answer"),
     (["--grid", "unsure", "--save-baseline", "new"], "every grid an answer"), (["--grid", "far", "--save-baseline", "new"], "different machines"),
     *(([*option, name], "") for option in (["--grid"], ["--baseline"], ["--diff", "--baseline"]) for name in ("late", "half", "stock", "note", "empty", "missing", "folder")),
     (["--baseline", "nothing"], "list of grids"), (["--baseline", "nothing", "--save-baseline", "nothing"], "list of grids"), (["--diff"], "requires"),
@@ -194,6 +194,85 @@ def test_a_refused_report_is_one_line_and_changes_nothing(args: list[str], words
     done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "g", *args, *extra], capture_output=True, text=True)
     assert (done.returncode, done.stdout, done.stderr.count("\n")) == (2, "", 1) and words in done.stderr and str(Path.cwd()) not in done.stderr
     assert _only_empty(before, *(["new"] if "same file" in words else []))
+
+
+def _damaged() -> dict[str, str]:
+    """Files that must not be used, each with one fault."""
+    good, row = json.dumps(_grid()), json.dumps(_grid()["results"][0])
+    return {
+        "same field twice": good.replace('"verdict": "allowed"', '"verdict": "blocked", "verdict": "allowed"'),
+        "same test twice": good.replace(row, f"{row}, {row}"),
+        "same column twice": f"{good}, {good.replace('files.hosts-read', 'files.other')}",
+        "row of another column": good.replace(row, row.replace('"default"', '"other"')),
+        "other schema": good.replace("spm/v1", "spm/v2"),
+        "odd machine": good.replace("a" * 12, "a" * 11),
+        "odd time": good.replace('"elapsed_ms": 1', '"elapsed_ms": Infinity'),
+        "deep": "[" * 100_000,
+        "not text": "\udcff",
+    }
+
+
+@pytest.mark.parametrize("option", ["--grid", "--baseline"])
+@pytest.mark.parametrize("fault", _damaged())
+def test_a_damaged_file_is_refused_in_one_line(option: str, fault: str, capsys: pytest.CaptureFixture[str]) -> None:
+    text = _damaged()[fault]
+    Path("bad").write_bytes((text if fault == "deep" else f"[{text}]").encode(errors="surrogateescape"))
+    before = _all()
+    given = ["--grid", "bad"] if option == "--grid" else ["--grid", "g", "--baseline", "bad", "--diff"]
+    assert main(["report", *given, "--html", "new"]) == 2 and _all() == before
+    out, err = capsys.readouterr()
+    assert out == "" and err.count("\n") == 1
+
+
+def test_a_reason_cannot_steer_the_terminal(capsys: pytest.CaptureFixture[str]) -> None:
+    Path("odd").write_text(json.dumps(_grid() | {"blank_reason": "x\x1b[2J\x9b31mcaf\u00e9", "results": []}))
+    assert main(["report", "--grid", "odd", "--html", "new"]) == 0
+    assert "left blank: x?[2J?31mcaf\u00e9" in capsys.readouterr().out and "x?[2J?31m" in Path("new").read_text()
+    assert main(["report", "--grid", "odd", "--save-baseline", "other"]) == 2 and "x?[2J?31m" in capsys.readouterr().err
+
+
+@command_
+def test_a_file_written_in_small_pieces_is_whole(command: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert main([*command, "whole"]) == 0
+    real = os.fdopen
+
+    class Slow:
+        def __init__(self, handle: Any) -> None:
+            self.handle = handle
+
+        def __enter__(self) -> Slow:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.handle.close()
+
+        def fileno(self) -> int:
+            return self.handle.fileno()
+
+        def write(self, data: memoryview) -> int:
+            return self.handle.write(data[:7])
+
+    monkeypatch.setattr(files.os, "fdopen", lambda *args, **more: Slow(real(*args, **more)))
+    assert main([*command, "new"]) == 0
+    whole, new = Path("whole").read_text(), Path("new").read_text()
+    assert len(new) > 7 and (new[:7], new[-7:]) == (whole[:7], whole[-7:])
+
+
+@command_
+def test_a_link_to_the_moved_file_does_not_count_as_the_file(command: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    real = os.fsync
+
+    def swap(handle: int) -> None:
+        real(handle)
+        Path("new").rename("moved")
+        Path("new").symlink_to("moved")
+
+    monkeypatch.setattr(files.os, "fsync", swap)
+    assert main([*command, "new"]) == 2 and Path("new").is_symlink() and Path("moved").read_bytes() == b""
+
+
+def test_a_baseline_saved_from_python_is_only_for_its_owner() -> None:
+    assert Path("base").stat().st_mode & 0o777 == 0o600
 
 
 def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[str]) -> None:
