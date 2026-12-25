@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.files import new_file, refuse, say
+from probe_matrix.files import new_files, refuse, say
 from probe_matrix.spec import Category, SCHEMA, Verdict
 
 Grid = dict[str, Any]
@@ -111,7 +111,7 @@ def _baseline(clean: list[Grid]) -> str:
 def save_baseline(grids: list[Grid], path: str | Path) -> None:
     """Save a new baseline that only you can read. FileExistsError if anything is there."""
     text = _baseline(_clean(grids))
-    with new_file(path, 0o600) as write:
+    with new_files((path, 0o600)) as write:
         write(text)
 
 
@@ -173,7 +173,7 @@ def _table(headers: tuple[str, ...], rows: list[tuple[str, ...]], red: set[int] 
     lines = [line(headers), '-+-'.join('-' * width for width in widths)]
     for i, row in enumerate(rows):
         text = line(row)
-        if red and i in red and sys.stdout.isatty():
+        if red and i in red and sys.stdout is not None and sys.stdout.isatty():
             text = '\x1b[31m' + text + '\x1b[0m'
         lines.append(text)
     return '\n'.join(lines)
@@ -289,13 +289,12 @@ def main(argv: list[str] | None = None) -> int:
     # Both files are made before anything is said. The baseline is filled last, and both are emptied if anything fails, so
     # there is never a new baseline that would hide an unreported regression. Two names for one place: the second is taken.
     try:
-        with new_file(parsed.save_baseline, 0o600) as save, new_file(parsed.html) as page:
+        with new_files((parsed.html, 0o666), (parsed.save_baseline, 0o600)) as write:
             say(terminal_out + '\n', sys.stdout)
-            page(html_out)
-            save(baseline_out)
+            write(html_out, baseline_out)
     except FileExistsError:
         return refuse('report: an output file already exists, or both outputs name the same file; not overwriting it')
     except (OSError, UnicodeEncodeError) as exc:
         why = exc.strerror or 'file error' if isinstance(exc, OSError) else 'this terminal or file cannot show a character of it'
-        return refuse(f'report: an output could not be written ({why}); a new file it made is empty')
+        return refuse(f'report: an output could not be written ({why}); do not use a new file it made')
     return 0

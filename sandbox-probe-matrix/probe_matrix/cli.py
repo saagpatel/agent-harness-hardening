@@ -11,7 +11,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from typing import cast
 
-from probe_matrix.files import new_file, refuse, say
+from probe_matrix.files import new_files, refuse, say
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -84,7 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         probes = [probe]
     try:
         assert_safe_environment(args=args)
-        with new_file(parsed.out) as write:  # before the run, so a place that cannot be used costs no measurement
+        with new_files((parsed.out, 0o666)) as write:  # before the run, so a place that cannot be used costs no measurement
             extra = {"keychain_enabled": "1"} if getattr(parsed, "enable_keychain", False) else None
             results = run_cell(parsed.harness, mode, probes, parsed.dry_run or parsed.run_dry_run, extra=extra)
             grid = {
@@ -111,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except FileExistsError:
         return refuse("run failed: the output file already exists; not overwriting it")
     except OSError:
-        return refuse("run failed: local fixture or output unavailable; details suppressed; a new output file is empty")
+        return refuse("run failed: local fixture or output unavailable; details suppressed; do not use a new output file")
     return 0
 
 

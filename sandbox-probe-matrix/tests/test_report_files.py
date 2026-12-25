@@ -100,6 +100,35 @@ def test_a_file_put_in_the_place_meanwhile_survives(command: list[str], monkeypa
     assert Path("new").read_text() == "someone else's" and set(_all()) - set(before) == {str(Path("new").absolute())}
 
 
+@pytest.mark.parametrize("nth", [1, 2])
+def test_when_closing_one_of_two_outputs_fails_both_are_empty(nth: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    before, real, closed = _all(), os.fdopen, []
+
+    class Broken:
+        def __init__(self, handle: Any) -> None:
+            self.handle = handle
+
+        def __enter__(self) -> Any:
+            return self.handle
+
+        def __exit__(self, *_: object) -> None:
+            self.handle.close()
+            closed.append(1)
+            if len(closed) == nth:
+                raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(files.os, "fdopen", lambda *args, **more: Broken(real(*args, **more)))
+    assert main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"]) == 2
+    assert len(closed) == nth and _only_empty(before, "page", "new")
+
+
+def test_a_comparison_with_something_red_needs_no_terminal() -> None:
+    before = _all()
+    args = [sys.executable, "-m", "probe_matrix", "report", "--grid", "g", "--baseline", "base", "--diff", "--html", "new"]
+    done = subprocess.run(["/bin/sh", "-c", 'exec "$@" >&-', "sh", *args], stderr=subprocess.PIPE, text=True)
+    assert done.returncode == 2 and "output could not be written" in done.stderr and done.stderr.count("\n") == 1 and _only_empty(before, "new")
+
+
 @command_
 def test_a_write_that_fails_leaves_an_empty_file(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     made = []
@@ -125,7 +154,7 @@ def test_a_stopped_run_leaves_an_empty_file(monkeypatch: pytest.MonkeyPatch) -> 
     assert _only_empty(before, "new")
 
 
-@pytest.mark.parametrize("fails", ["page full", "new full", "page replaced", "new replaced"])
+@pytest.mark.parametrize("fails", ["page full", "new full", "page replaced", "new replaced", "page replaced-late"])
 def test_when_one_of_two_outputs_fails_both_are_empty(fails: str, monkeypatch: pytest.MonkeyPatch) -> None:
     before, real, calls = _all(), os.fsync, []
     name, how = fails.split()
@@ -133,14 +162,14 @@ def test_when_one_of_two_outputs_fails_both_are_empty(fails: str, monkeypatch: p
     def last(handle: int) -> None:
         real(handle)
         calls.append(handle)
-        if len(calls) == ["page", "new"].index(name) + 1:
+        if len(calls) == (2 if how == "replaced-late" else ["page", "new"].index(name) + 1):
             if how == "full":
                 raise OSError(28, "No space left on device")
             Path(name).rename("moved")
             Path(name).write_text("someone else's")
 
     monkeypatch.setattr(files.os, "fsync", last)
-    assert main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"]) == 2
+    assert main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"]) == 2 and len(calls) >= 1
     if how == "full":
         assert _only_empty(before, "page", "new")
     else:
@@ -176,7 +205,7 @@ def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[
 def test_names_that_the_disk_takes_for_one_are_one_place(capsys: pytest.CaptureFixture[str]) -> None:
     folds, before = Path("NOTE").exists(), _all()
     assert main(["report", "--grid", "g", "--html", "new", "--save-baseline", "NEW"]) == (2 if folds else 0)
-    assert not folds or (_only_empty(before, "NEW") and "name the same file" in capsys.readouterr().err)
+    assert not folds or (_only_empty(before, "new") and "name the same file" in capsys.readouterr().err)
 
 
 @pytest.mark.parametrize("closed", ["reader gone", "not open"])
