@@ -11,7 +11,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from typing import cast
 
-from probe_matrix.files import new_file, say
+from probe_matrix.files import new_file, refuse, say
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -105,19 +105,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             with suppress(OSError):  # an extra beside the JSON, which is out already
                 say(table, sys.stderr)
     except HostIdentityUnavailable as exc:
-        print(f"run failed: {exc}", file=sys.stderr)
-        return 2
+        return refuse(f"run failed: {exc}")
     except UnsafeEnvironment as exc:
-        print(f"safety preflight: {exc}", file=sys.stderr)
-        return 2
+        return refuse(f"safety preflight: {exc}")
     except FileExistsError:
-        print("run failed: the output file already exists; not overwriting it", file=sys.stderr)
-        return 2
+        return refuse("run failed: the output file already exists; not overwriting it")
     except OSError:
-        print(
-            "run failed: local fixture or output unavailable; details suppressed; a new output file is empty", file=sys.stderr
-        )
-        return 2
+        return refuse("run failed: local fixture or output unavailable; details suppressed; a new output file is empty")
     return 0
 
 

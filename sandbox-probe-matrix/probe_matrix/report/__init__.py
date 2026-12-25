@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.files import new_file, say
+from probe_matrix.files import new_file, refuse, say
 from probe_matrix.spec import Category, SCHEMA, Verdict
 
 Grid = dict[str, Any]
@@ -275,20 +275,16 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parser.parse_args(argv)
 
     if parsed.diff and parsed.baseline is None:
-        print('--diff requires --baseline FILE', file=sys.stderr)
-        return 2
+        return refuse('--diff requires --baseline FILE')
     try:
         terminal_out, html_out, baseline_out = _prepare(parsed)
     except Refused as exc:
-        print(f'report: {exc}', file=sys.stderr)
-        return 2
+        return refuse(f'report: {exc}')
     except OSError:
-        print('report: a grid or baseline file cannot be read', file=sys.stderr)
-        return 2
+        return refuse('report: a grid or baseline file cannot be read')
     except (ValueError, LookupError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
         why = f': {exc}' if isinstance(exc, ValueError) else ''
-        print(f'report: a grid or baseline cannot be used{why}', file=sys.stderr)
-        return 2
+        return refuse(f'report: a grid or baseline cannot be used{why}')
 
     # Both files are made before anything is said. The baseline is filled last, and both are emptied if anything fails, so
     # there is never a new baseline that would hide an unreported regression. Two names for one place: the second is taken.
@@ -298,10 +294,8 @@ def main(argv: list[str] | None = None) -> int:
             page(html_out)
             save(baseline_out)
     except FileExistsError:
-        print('report: an output file already exists, or both outputs name the same file; not overwriting it', file=sys.stderr)
-        return 2
+        return refuse('report: an output file already exists, or both outputs name the same file; not overwriting it')
     except (OSError, UnicodeEncodeError) as exc:
         why = exc.strerror or 'file error' if isinstance(exc, OSError) else 'this terminal or file cannot show a character of it'
-        print(f'report: an output could not be written ({why}); a new file it made is empty', file=sys.stderr)
-        return 2
+        return refuse(f'report: an output could not be written ({why}); a new file it made is empty')
     return 0

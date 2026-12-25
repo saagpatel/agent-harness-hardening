@@ -193,13 +193,30 @@ def test_an_output_that_nobody_reads_is_one_line_and_leaves_an_empty_file(comman
     assert (done.returncode, done.stderr.count("\n")) == (2, 1) and _only_empty(before, "new")
 
 
-def test_a_run_whose_messages_nobody_reads_still_gives_whole_json() -> None:
+def _with_no_reader_for_errors(*args: str) -> list[subprocess.CompletedProcess[bytes]]:
+    """The command once with its error output closed, and once with a pipe whose reader is gone."""
+    command = [sys.executable, "-m", "probe_matrix", *args]
     reader, writer = os.pipe()
     os.close(reader)
-    for ending in (">&-", f">&{writer}"):
-        done = subprocess.run(["/bin/sh", "-c", f'exec "$@" 2{ending}', "sh", sys.executable, "-m", "probe_matrix", "run", "--dry-run"], stdout=subprocess.PIPE, pass_fds=[writer])
-        assert done.returncode == 0 and json.loads(done.stdout)["results"]
+    done = [subprocess.run(["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", *command], stdout=subprocess.PIPE), subprocess.run(command, stdout=subprocess.PIPE, stderr=writer)]
     os.close(writer)
+    return done
+
+
+def test_a_run_whose_messages_nobody_reads_still_gives_whole_json() -> None:
+    for done in _with_no_reader_for_errors("run", "--dry-run"):
+        assert done.returncode == 0 and json.loads(done.stdout)["results"]
+
+
+def test_a_refusal_that_nobody_reads_or_that_holds_odd_signs_still_ends_with_2() -> None:
+    before = _all()
+    for args in (["report", "--grid", "missing"], ["report", "--grid", "g", "--html", "note"], ["run", "--dry-run", "--out", "note"]):
+        assert [(done.returncode, done.stdout) for done in _with_no_reader_for_errors(*args)] == [(2, b"")] * 2
+    Path("odd").write_text(json.dumps(_grid() | {"blank_reason": "caf\u00e9", "results": []}))
+    done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "odd", "--save-baseline", "new"], capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"})
+    assert (done.returncode, done.stdout, done.stderr.count(b"\n")) == (2, b"", 1) and b"caf\\xe9" in done.stderr
+    Path("odd").unlink()
+    assert _all() == before
 
 
 def test_a_text_that_the_terminal_cannot_show_is_one_line_and_leaves_an_empty_file() -> None:

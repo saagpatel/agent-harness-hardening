@@ -9,6 +9,7 @@ another program has put there meanwhile. A program that is killed can leave it u
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -55,3 +56,10 @@ def say(text: str, stream: TextIO | None) -> None:
             os.dup2(nowhere, stream.fileno())
             os.close(nowhere)
         raise
+
+
+def refuse(text: str) -> int:
+    """Say on the error output why nothing was done, and give the exit code for it, also when nobody can read the line."""
+    with suppress(OSError):
+        say(text.encode("ascii", "backslashreplace").decode() + "\n", sys.stderr)
+    return 2
