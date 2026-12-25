@@ -1,5 +1,7 @@
 # Tournament-11 Harness Hardening — Staging
 
+> Status: active.
+
 Blue-team patches for the config-integrity layer. Installing the staged hooks
 is an operator step.
 
