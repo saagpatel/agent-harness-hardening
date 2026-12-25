@@ -44,9 +44,10 @@ def _find(program: str) -> str:
 
 def _version(program: str) -> str:
     """The program's own name and number, or "unknown". Nothing else it prints is kept. It is asked exactly as it is
-    run later, because a wrapper may choose another program by a variable or a folder."""
+    run later, because a wrapper may choose another program by a variable or by a file in a folder above it: the run starts
+    in a new folder inside this one."""
     try:
-        said = _run_in_own_group([program, "--version"], _agent_env(), "/", capture=True, timeout=30).strip()
+        said = _run_in_own_group([program, "--version"], _agent_env(), os.getcwd(), capture=True, timeout=30).strip()
     except OSError as exc:
         raise ResultRejected(f"the program {Path(program).name} was not found or cannot be started") from exc
     line = said.splitlines()[0] if said else ""

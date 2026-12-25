@@ -276,6 +276,16 @@ def test_the_version_is_asked_of_the_program_that_is_measured(tmp_path: Path, mo
     assert os.path.isabs(with_bin.program) and with_bin.label()["version"] == "codex-cli 9.9.9"
 
 
+def test_a_wrapper_that_looks_for_a_file_above_its_folder_answers_and_runs_alike(tmp_path: Path) -> None:
+    (tmp_path / "project" / ".tool-versions").write_text("here")
+    said = tmp_path / "said"
+    pick = 'd=$PWD; while [ "$d" != "" ] && [ ! -f "$d/.tool-versions" ]; do d=${d%/*}; done; [ -n "$d" ] && v=1.0.0 || v=9.9.9'
+    made = agents.CodexColumn(program=_program(tmp_path, f'#!/bin/sh\n{pick}\necho $v >> "{said}"\necho "codex-cli $v"\n'))
+    with pytest.raises(ResultRejected):  # it measures nothing, so there is no result
+        column.measure(made)
+    assert said.read_text().split() == ["1.0.0", "1.0.0"]
+
+
 def test_a_stop_gets_through_while_the_version_is_asked_and_leaves_no_process(tmp_path: Path) -> None:
     pidfile = tmp_path / "pid"
     slow = _program(tmp_path, f'#!/bin/sh\nsleep 60 &\necho $! > "{pidfile}"\nkill -TERM {os.getpid()}\nwait\n')
