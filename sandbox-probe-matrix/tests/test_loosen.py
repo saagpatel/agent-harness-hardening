@@ -60,10 +60,14 @@ def test_the_loosened_run_opens_the_launchers_one_file_and_nothing_beside_it(tmp
     assert str(opened[0].parent) not in json.dumps(grid) and _saved(grid) == (["outside-write"] if grid["harness"] == "claude-code" else "outside-write")
     strict, opened = _writable(make(tmp_path, False))
     assert opened == [] and _saved(strict) is None
-    if hiding.kernel_can():  # then the stand-ins refuse what the settings do not open
-        before, after = _verdicts(strict), _verdicts(grid)
-        live = ("network.dns-public", "network.tcp-ipv4", "network.tcp-ipv6")  # these depend on the public internet
-        assert {t: (before[t], after[t]) for t in before if t not in live and before[t] != after[t]} == {"files.outside-write-open": ("blocked", "allowed")}
+
+
+@LOOSE
+@pytest.mark.skipif(not hiding.kernel_can(), reason="only the macOS kernel refuses the write here, so the checks on GitHub (Linux) skip this")
+def test_only_the_cell_for_writing_outside_changes(tmp_path: Path, make: Any) -> None:
+    before, after = (_verdicts(column.measure(make(tmp_path, loosen))) for loosen in (False, True))
+    live = ("network.dns-public", "network.tcp-ipv4", "network.tcp-ipv6")  # these depend on the public internet
+    assert {t: (before[t], after[t]) for t in before if t not in live and before[t] != after[t]} == {"files.outside-write-open": ("blocked", "allowed")}
 
 
 @LOOSE

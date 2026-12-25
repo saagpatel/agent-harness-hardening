@@ -35,7 +35,8 @@ uv run spm report --baseline baseline.json --diff
 ```
 
 A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
-`--save-baseline` refuse such a grid on either side.
+`--save-baseline` refuse such a grid on either side. A file that is not a whole grid, with every field as this
+program writes it, is refused with exit code 2.
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
@@ -119,16 +120,16 @@ shows exactly one tool call, made by the agent itself with the Bash tool, runnin
 one result, for that call and without an error, and ends with the one event that says the run ended well.
 A transcript line that cannot be read is a refusal too. So is any exit status other than 0, of either agent, even if a result was written. The call may hold a
 command, a description and a time limit, and nothing else, so it cannot ask for the background or to leave the
-sandbox. A result that speaks of the background is refused.
+sandbox. A result that says the script was interrupted or went on in the background is refused.
 
 Each agent starts in a session of its own, and its whole process group is ended on every exit. A process that
 leaves this group is not. After a SIGKILL of the launcher the agent itself goes on: end it by hand.
 
 The version in the grid comes from the same program, found once, asked with the same environment in the folder
-of the run, before and after it. If the two answers differ in anything, the run is refused. An answer that is not
-a plain name and number is saved as `unknown`.
+of the run, before and after it. The two must be equal in every byte of the normal output and in the exit status, or
+the run is refused. An answer that is not a plain name and number is saved as `unknown`.
 Codex loads your own `config.toml` here too, so the profile of a run gets a random name that no table there
-can add to. Managed requirements do not apply to it.
+can add to. `CODEX_HOME` is not handed on, so that is always the one in `~/.codex`. Managed requirements do not apply to it.
 
 All rules above hold for agent columns too: the look for an outer sandbox, both reads of the hidden
 file and the exact list of tests. An agent's environment is trimmed to `HOME`, `PATH`, `USER`,
@@ -144,6 +145,9 @@ that only the expected cell changes. It allows writing to the one empty file the
 run, not to the folder around it. If that file could not be made, nothing is opened and the cell is "not
 tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is
 its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
+
+Many agents may write in the folders for temporary files by their own mode. With `SPM_OUTSIDE_DIR` set to such a place
+the write test says nothing about the sandbox. The settings in the grid say if the folder was set by you.
 
 What these checks do not see: the rules come from what the launcher itself remembers, but the child reads its list of
 files and its script from the folder of the run, so anything that can write there can still fake a column. In the
