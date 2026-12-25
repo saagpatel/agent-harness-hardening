@@ -75,6 +75,8 @@ yourself, not protection: whoever can edit the sheet by hand can edit the record
 uv run spm column --harness shell --guess-sheet SHEET.md --out OUTSIDE/shell.json
 uv run spm column --harness codex --guess-sheet SHEET.md --out OUTSIDE/codex.json
 uv run spm column --harness claude-code --guess-sheet SHEET.md --out OUTSIDE/claude.json
+uv run spm changed OUTSIDE/codex.json OUTSIDE/codex-2.json     # which cells differ between two runs
+uv run spm page OUTSIDE/shell.json OUTSIDE/claude.json OUTSIDE/codex.json --guess-sheet SHEET.md --out OUTSIDE/PAGE.html
 ```
 
 `spm column` runs the tests in a child process and writes one grid. This measures what a
@@ -162,10 +164,17 @@ tested". A path to it with `*`, `?` or `[` is refused, because an agent may read
 its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
 
 Many agents may write in the folders for temporary files by their own mode. With `SPM_OUTSIDE_DIR` set to such a place
-the write test says nothing about the sandbox. The settings in the grid say if the folder was set by you.
+the write test says nothing about the sandbox. The settings in the grid and the head of its column on the page say if the folder was set by you.
 
 What these checks do not see: the rules come from what the launcher itself remembers, but the child reads its list of
 files and its script from the folder of the run, so anything that can write there can still fake a column. In the
 transcript only tool calls, their results and the final event are judged. Other events and all text are passed over.
 What a program prints as errors is not read. A program replaced by one that gives the same answer about its version
 is not noticed, nor is a wrapper that starts another program for that question alone.
+
+`page` takes one grid per harness. It refuses a grid from another computer, a grid that does not
+carry the recorded sheet's hash, a loosened run, and an output file that exists.
+`changed` refuses blank grids and runs of different harnesses, machines or modes;
+a loosened run may be compared with its strict one. It names both versions and the settings that differ, says when a version is
+unknown, and exits with 1 when a cell changed and 0 when none did. Both commands refuse a file that is not
+a grid and a grid without proof that its controls passed. A refusal exits with 2 and says why.
