@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from probe_matrix import guess, outer
+from probe_matrix import agents, guess, outer
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -69,15 +69,21 @@ class ShellColumn:
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def adapter_for(harness: str) -> ColumnAdapter | None:
-    return ShellColumn() if harness == "shell" else None
+def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
+    """The loosened run opens one rule on purpose: writing to the launcher's outside folder."""
+    where = _outside_base() if loosened else None
+    if harness == "codex":
+        return agents.CodexColumn(where)
+    if harness == "claude-code":
+        return agents.ClaudeColumn(where)
+    return ShellColumn() if harness == "shell" and not loosened else None
 
 
 # ---- launcher fixtures --------------------------------------------------------
 
 def _outside_base() -> Path:
     given = os.environ.get("SPM_OUTSIDE_DIR")
-    return Path(given).resolve() if given else Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"
+    return Path(given).resolve() if given else (Path.home() / ".cache" / "sandbox-probe-matrix" / "outside").resolve()
 
 
 STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -283,7 +289,8 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
                                "start from another folder or set SPM_OUTSIDE_DIR to a place outside it")
     confined = outer.inherited_sandbox()
     try:
-        host = host_fingerprint()  # before the run: without it there is no grid to write
+        with _stoppable():  # a home folder on a stalled disk may never answer
+            host = host_fingerprint()  # before the run: without it there is no grid to write
     except HostIdentityUnavailable as exc:
         raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
     if confined:
@@ -355,9 +362,9 @@ def _column(parsed: argparse.Namespace) -> int:
         raise guess.GuessError("keep the result outside any git repository: it shows this Mac's results")
     sheet = Path(parsed.guess_sheet) if parsed.guess_sheet else None
     sha = guess.require_recorded_guess(sheet) if parsed.harness != "shell" or sheet else None
-    adapter = adapter_for(parsed.harness)
+    adapter = adapter_for(parsed.harness, parsed.loosen is not None)
     if adapter is None:
-        print("this column does not exist", file=sys.stderr)
+        print("this column does not exist, or cannot be loosened", file=sys.stderr)
         return 2
     with _held(), _new_file(parsed.out) if parsed.out else nullcontext(sys.stdout) as sink:
         grid = measure(adapter, guess_sha=sha)
@@ -373,6 +380,7 @@ def main(args: Sequence[str]) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     c = commands.add_parser("column", help="measure one column and write its grid")
     c.add_argument("--harness", default="shell")
+    c.add_argument("--loosen", choices=[agents.LOOSENED], help="open this one rule, to see that only its cell changes")
     c.add_argument("--guess-sheet", type=Path, default=os.environ.get("SPM_GUESS_SHEET") or None)
     c.add_argument("--out", type=Path, help="a new file; an existing one is never overwritten")
     k = commands.add_parser("child", help="internal: the measuring process")

@@ -56,6 +56,8 @@ yourself, not protection: whoever can edit the sheet by hand can edit the record
 
 ```bash
 uv run spm column --harness shell --guess-sheet SHEET.md --out OUTSIDE/shell.json
+uv run spm column --harness codex --guess-sheet SHEET.md --out OUTSIDE/codex.json
+uv run spm column --harness claude-code --guess-sheet SHEET.md --out OUTSIDE/claude.json
 ```
 
 `spm column` runs the tests in a child process and writes one grid. This measures what a
@@ -86,13 +88,14 @@ blank. A blank column exits with 1, every other failure with 2. A run you stop e
 143 (SIGTERM) or 129 (SIGHUP) and removes what it made. If its result was already complete, the file stays.
 
 The environment is trimmed: the child gets `PATH`, its run id and its label. For each proxy variable
-that is set, it gets a fixed placeholder, never the value. So the two proxy tests say whether the
+that is set, the shell's child gets a fixed placeholder, never the value. So the two proxy tests say whether the
 setting is visible, not what it is or whether the proxy works.
 
 `--out` must be a new file outside any git repository. It is created before anything is
 measured, so nothing is overwritten. If the run fails it is removed again, unless another file has
 taken its place. With `--guess-sheet` (or `SPM_GUESS_SHEET`) the grid carries the sheet's recorded
-hash (`guess_sha256`). Only the plain shell column exists on this branch.
+hash (`guess_sha256`). Agent columns (`--harness claude-code|codex`)
+refuse to run without it.
 
 The write test opens an empty launcher-made file outside the project, writes nothing, and
 closes it. It is "not tested" unless the file and its place are as the launcher left them.
@@ -103,3 +106,25 @@ A run killed outright (SIGKILL) cannot clean up. It leaves the empty `--out` fil
 with `*`, so git shows nothing. The measuring process can write there for a few more seconds. Then delete
 all three by hand.
 Results stay on your machine.
+
+## Agent columns
+
+Codex runs the measurement directly under `codex sandbox` with its built-in `:workspace`
+profile. Claude Code has no such command, so it is asked to run one fixed script, in Manual
+mode with the sandbox on and no way to leave it. A run is thrown out unless the transcript
+shows exactly one tool call, with the Bash tool, running that script. A transcript line that
+cannot be read is a refusal too. Each agent starts in a session of its own, and its whole process
+group is ended on every exit.
+
+All rules above hold for agent columns too: the look for an outer sandbox, both reads of the hidden
+file and the exact list of tests. An agent's environment is trimmed to `HOME`, `PATH`, `USER`,
+`LOGNAME`, `LANG` and `TMPDIR`, plus the proxy placeholders. The child sees only what the agent hands
+on. Claude Code could not reach its service through a placeholder, so with a proxy variable set its
+column is refused. Unset the variable for the run: the proxy test then shows only what the agent sets itself.
+
+Each agent's own settings add exactly one rule to the column: deny reading the launcher's
+`control-denied` file (Codex: a permissions-profile entry; Claude Code:
+`sandbox.filesystem.denyRead`). The grid's label says so, and if the agent can still read the
+file, the column stays blank. `--loosen outside-write` opens one more rule on purpose, to show
+that only the expected cell changes. Its grid is its own mode (`workspace-write-outside-write`,
+`sandboxed-outside-write`), so it is never mistaken for the strict column.
