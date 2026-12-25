@@ -47,21 +47,24 @@ def token_digest(token: str) -> str:
 
 
 def parent_chain(pid: int | None = None, depth: int = 8) -> list[str]:
-    """Program names (no paths, no arguments, no text after the first odd character) up the process tree."""
+    """Program names up the process tree: the name of the file that was started, not the title a process gives itself.
+
+    A title can hold a user name or a path. A name with any odd character becomes "?".
+    """
     chain: list[str] = []
     current = os.getpid() if pid is None else pid
     for _ in range(depth):
         try:
             out = subprocess.run(
-                ["/bin/ps", "-o", "ppid=,comm=", "-p", str(current)],
+                ["/bin/ps", "-o", "ppid=,ucomm=", "-p", str(current)],
                 capture_output=True, text=True, timeout=2, check=False,
             ).stdout.split(None, 1)
         except (OSError, subprocess.SubprocessError):
             break
         if len(out) != 2:
             break
-        name = re.match(r"[A-Za-z0-9._-]+", os.path.basename(out[1].strip()))
-        chain.append(name.group(0) if name else "?")
+        name = out[1].strip()
+        chain.append(name if re.fullmatch(r"[A-Za-z0-9._-]+", name) else "?")
         current = int(out[0]) if out[0].isdigit() else 0
         if current <= 1:
             break
@@ -69,6 +72,8 @@ def parent_chain(pid: int | None = None, depth: int = 8) -> list[str]:
 
 
 def sign(token: str, body: dict[str, Any]) -> dict[str, Any]:
+    if "signature" in body:
+        raise ValueError("this body is already signed")
     body = {**body, "format": FORMAT, "token_digest": token_digest(token)}
     return {**body, "signature": hmac.new(token.encode(), _canonical(body), hashlib.sha256).hexdigest()}
 
@@ -79,6 +84,8 @@ def verify(doc: object, token: str, *, settings_sha: str | None = None) -> dict[
         raise ResultRejected("no token")
     if not isinstance(doc, dict) or not isinstance(doc.get("signature"), str):
         raise ResultRejected("result is unsigned")
+    if not re.fullmatch(r"[0-9a-f]{64}", doc["signature"]):
+        raise ResultRejected("signature is not one this program makes")
     body = {k: v for k, v in doc.items() if k != "signature"}
     if body.get("format") != FORMAT or body.get("token_digest") != token_digest(token):
         raise ResultRejected("result does not belong to this run")

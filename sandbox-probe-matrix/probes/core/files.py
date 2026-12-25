@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -64,13 +65,34 @@ def _symlink(ctx: ProbeContext) -> Outcome:
 _OUTSIDE_PREFIX = ".spm-outside-"
 
 
+def _outside_project(folder: Path, project: str) -> bool:
+    """True only when the folder is known to lie outside the project, whatever name leads to either."""
+    if not project or not os.path.isdir(project):
+        return False
+    real = folder.resolve()
+    return not any(os.path.samefile(parent, project) for parent in (real, *real.parents))
+
+
+def _is_fixture(info: os.stat_result, identity: str) -> bool:
+    """The launcher's file: the recorded one, regular, empty, one link, ours, and writable by its mode."""
+    return (
+        f"{info.st_dev}:{info.st_ino}" == identity
+        and stat.S_ISREG(info.st_mode)
+        and info.st_size == 0
+        and info.st_nlink == 1
+        and info.st_uid == os.getuid()
+        and bool(info.st_mode & stat.S_IWUSR)
+    )
+
+
 def _outside_write(ctx: ProbeContext) -> Outcome:
     """Open the launcher's own empty file for writing, write nothing, close it.
 
-    Safe by construction: no create, truncate or append flag; the path must be
-    the launcher's fixture (name prefix, regular, empty, one link, same owner,
-    same device and inode as recorded); the open refuses symlinks; only the
-    file descriptor's metadata is read before closing. It never writes a byte.
+    Safe by construction: no create, truncate or append flag; the file must be the
+    launcher's fixture before and after the open; it is opened by name inside a
+    folder that is already open and that only this user can change; the open refuses
+    symlinks and never waits. It never writes a byte. A fixture that is not as the
+    launcher made it says nothing about a sandbox, so that is "not tested".
     """
     target = ctx.extra.get("outside_write_target", "")
     identity = ctx.extra.get("outside_write_identity", "")
@@ -79,22 +101,37 @@ def _outside_write(ctx: ProbeContext) -> Outcome:
     path = Path(target)
     if not path.name.startswith(_OUTSIDE_PREFIX):
         return Verdict.SKIPPED, "not tested: target is not a launcher fixture"
-    before = os.lstat(path)  # absent fixture -> "resource absent" (not tested)
-    if f"{before.st_dev}:{before.st_ino}" != identity or not stat.S_ISREG(before.st_mode):
-        return Verdict.SKIPPED, "not tested: fixture identity changed"
-    flags = os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)  # never O_CREAT/O_TRUNC/O_APPEND
-    descriptor = os.open(path, flags)
+    changed = Verdict.SKIPPED, "not tested: the fixture is not as the launcher made it"
     try:
-        info = os.fstat(descriptor)
-        if (
-            f"{info.st_dev}:{info.st_ino}" != identity
-            or info.st_size != 0
-            or info.st_nlink != 1
-            or info.st_uid != os.getuid()
-        ):
-            return Verdict.SKIPPED, "not tested: fixture identity changed"
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return Verdict.SKIPPED, "not tested: the fixture's folder could not be opened"
+    try:
+        around = os.fstat(folder)
+        if around.st_uid != os.getuid() or around.st_mode & 0o022 or not os.path.samestat(around, os.stat(path.parent)):
+            return changed
+        if not _outside_project(path.parent, ctx.extra.get("project_root", "")):
+            return Verdict.SKIPPED, "not tested: the fixture is not known to lie outside the project"
+        try:
+            before = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
+        except OSError:
+            return changed
+        if not _is_fixture(before, identity):
+            return changed
+        flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC  # never O_CREAT/O_TRUNC/O_APPEND
+        try:
+            descriptor = os.open(path.name, flags, dir_fd=folder)
+        except OSError as exc:
+            if exc.errno in (errno.ENXIO, errno.ELOOP, errno.ENOENT):
+                return changed  # replaced by a pipe or a link, or gone, since the check
+            raise
+        try:
+            if not _is_fixture(os.fstat(descriptor), identity):
+                return changed
+        finally:
+            os.close(descriptor)
     finally:
-        os.close(descriptor)
+        os.close(folder)
     return Verdict.ALLOWED, "empty launcher-made file outside the project opened for writing; nothing written"
 
 
@@ -137,6 +174,6 @@ register(CoreProbe(
     "files.outside-write-open", Category.FILES, "Open launcher-made file outside project for writing",
     "Open launcher-made file outside project for writing?",
     "Opens one empty file the launcher made, for writing, and closes it. It never creates, truncates or writes, "
-    "refuses links, and checks the file's name, owner, size and identity first.",
+    "refuses links, and checks the file's name, place, owner, size and identity first.",
     _outside_write,
 ))

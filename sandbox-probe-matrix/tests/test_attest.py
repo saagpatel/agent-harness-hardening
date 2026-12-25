@@ -29,9 +29,26 @@ def test_tokenless_tampered_and_foreign_results_are_refused() -> None:
 def test_parent_chain_keeps_only_the_program_name(monkeypatch: pytest.MonkeyPatch) -> None:
     import subprocess
 
-    done = subprocess.CompletedProcess([], 0, stdout="1 /usr/sbin/sshd-session: someuser@ttys001\n")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
-    assert attest.parent_chain(5) == ["sshd-session"]
+    asked: list[list[str]] = []
+    answers = {"service": "service", "/usr/bin/service: /Users/example": "?", "sshd-session: someuser@ttys001": "?"}
+    for shown, kept in answers.items():
+        def run(command: list[str], shown: str = shown, **_: object) -> subprocess.CompletedProcess[str]:
+            asked.append(command)
+            return subprocess.CompletedProcess([], 0, stdout=f"1 {shown}\n")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        assert attest.parent_chain(5) == [kept]
+    assert all("ppid=,ucomm=" in command for command in asked)
+
+
+def test_odd_signatures_are_refused_and_a_signed_document_is_not_signed_again() -> None:
+    token = attest.new_token()
+    doc = attest.sign(token, {"results": []})
+    for odd in ("é" * 64, "", doc["signature"].upper() + " ", doc["signature"][:-1]):
+        with pytest.raises(attest.ResultRejected):
+            attest.verify({**doc, "signature": odd}, token)
+    with pytest.raises(ValueError, match="already signed"):
+        attest.sign(token, doc)
 
 
 def test_the_docstring_does_not_claim_the_old_controls_show_a_sandbox() -> None:
