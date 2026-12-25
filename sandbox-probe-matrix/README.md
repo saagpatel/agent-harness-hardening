@@ -34,6 +34,9 @@ uv run spm run --harness shell --mode default
 uv run spm report --baseline baseline.json --diff
 ```
 
+A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
+`--save-baseline` refuse such a grid on either side.
+
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
 ## Guesses first
