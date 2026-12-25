@@ -3,8 +3,8 @@
 Launcher (outside any sandbox): makes the fixtures and a one-time token, asks a
 `ColumnAdapter` to run the child, then verifies the signed result file.
 Child (inside whatever the adapter wraps it in): runs the two controls, then the
-tests, and signs what it saw. The shell adapter runs the child directly. Agent
-adapters (Claude Code, Codex) plug into the same interface and are not wired yet.
+tests, and signs what it saw. The shell adapter runs the child directly. The agent
+adapters (Claude Code, Codex) are in `agents` and plug into the same interface.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from probe_matrix import attest, guess
+from probe_matrix import agents, attest, guess, page
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import SCHEMA, Category, ProbeContext, ProbeResult, Verdict, all_probes, host_fingerprint
@@ -60,8 +60,14 @@ class ShellColumn:
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def adapter_for(harness: str) -> ColumnAdapter | None:
-    return ShellColumn() if harness == "shell" else None
+def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
+    """The loosened run opens one rule on purpose: writing to the launcher's outside folder."""
+    where = _outside_base() if loosened else None
+    if harness == "codex":
+        return agents.CodexColumn(where)
+    if harness == "claude-code":
+        return agents.ClaudeColumn(where)
+    return ShellColumn() if harness == "shell" and not loosened else None
 
 
 # ---- launcher fixtures --------------------------------------------------------
@@ -201,6 +207,7 @@ def measure(adapter: ColumnAdapter, project: str | None = None) -> dict[str, Any
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "harness": label["harness"], "mode": label["mode"], "version": label["version"],
+        "settings": label["settings"],
         "host_fingerprint": host_fingerprint(),
         "controls": body["controls"], "blank_reason": body["blank_reason"],
         "settings_sha256": body["settings_sha256"], "parent_chain": body["parent_chain"],
@@ -229,9 +236,17 @@ def main(args: Sequence[str]) -> int:
     gs.add_parser("verify").add_argument("sheet", type=Path)
     c = commands.add_parser("column", help="measure one column through the signed-result path")
     c.add_argument("--harness", default="shell")
-    c.add_argument("--mode")
+    c.add_argument("--mode", help="refused unless it is the one mode this column is measured in")
+    c.add_argument("--loosen", choices=[agents.LOOSENED], help="open this one rule, to see that only its cell changes")
     c.add_argument("--guess-sheet", type=Path, default=os.environ.get("SPM_GUESS_SHEET") or None)
     c.add_argument("--out", type=Path)
+    w = commands.add_parser("page", help="one local page: the columns, your guesses, and the ones that were wrong")
+    w.add_argument("grids", type=Path, nargs="+")
+    w.add_argument("--guess-sheet", type=Path, required=True)
+    w.add_argument("--out", type=Path, required=True)
+    d = commands.add_parser("changed", help="list the cells that differ between two runs of one column")
+    d.add_argument("first", type=Path)
+    d.add_argument("second", type=Path)
     k = commands.add_parser("child", help="internal: the measuring process")
     k.add_argument("--manifest", type=Path, required=True)
     k.add_argument("--out", type=Path, required=True)
@@ -241,11 +256,27 @@ def main(args: Sequence[str]) -> int:
             return child_main(parsed.manifest, parsed.out)
         if parsed.command == "guess":
             return _guess(parsed)
+        if parsed.command == "changed":
+            first, second = (verdict_table(json.loads(p.read_text())) for p in (parsed.first, parsed.second))
+            cells = [t for t in sorted(first | second) if first.get(t) != second.get(t)]
+            print("\n".join(f"{t}: {first.get(t, 'missing')} then {second.get(t, 'missing')}" for t in cells) or "no cell changed")
+            return 1 if cells else 0
+        if parsed.command == "page":
+            if _inside_git(parsed.out):
+                raise guess.GuessError("keep the page outside any git repository: it shows this Mac's results")
+            guess.require_recorded_guess(parsed.guess_sheet)
+            grids = [json.loads(p.read_text()) for p in parsed.grids]
+            parsed.out.write_text(page.render(grids, guess.validate(parsed.guess_sheet.read_text())), encoding="utf-8")
+            print(f"wrote {parsed.out}")
+            return 0
         if parsed.harness != "shell":
             guess.require_recorded_guess(Path(parsed.guess_sheet) if parsed.guess_sheet else None)
-        adapter = adapter_for(parsed.harness)
+        adapter = adapter_for(parsed.harness, parsed.loosen is not None)
         if adapter is None:
-            print("no adapter is wired for this harness yet", file=sys.stderr)
+            print("this column does not exist, or cannot be loosened", file=sys.stderr)
+            return 2
+        if parsed.mode and parsed.mode != adapter.label()["mode"]:
+            print("this column is not measured in that mode", file=sys.stderr)
             return 2
         grid = measure(adapter)
     except guess.GuessError as exc:

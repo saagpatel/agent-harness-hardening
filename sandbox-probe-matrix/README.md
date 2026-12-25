@@ -42,6 +42,10 @@ Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 uv run spm guess init --out SHEET.md     # blank guess sheet (keep it outside git)
 uv run spm guess check SHEET.md          # validate, record SHA-256 and time next to it
 uv run spm column --harness shell        # launcher -> measuring child -> signed result
+uv run spm column --harness codex --guess-sheet SHEET.md --out codex.json
+uv run spm column --harness claude-code --guess-sheet SHEET.md --out claude.json
+uv run spm changed codex.json codex-2.json     # which cells differ between two runs
+uv run spm page shell.json claude.json codex.json --guess-sheet SHEET.md --out PAGE.html
 ```
 
 A column first passes two controls (a launcher-made readable file inside the
@@ -51,3 +55,10 @@ result file signed with it (HMAC-SHA256) whose settings hash matches. Agent
 columns (`--harness claude-code|codex`) refuse to run until a recorded guess
 hash exists (`--guess-sheet` or `SPM_GUESS_SHEET`). The write test opens an
 empty launcher-made file outside the project, writes nothing, and closes it.
+
+Codex runs the measurement directly under `codex sandbox` with its built-in
+`:workspace` profile. Claude Code has no such command, so it is asked to run one
+fixed script, in Manual mode with the sandbox on and no way to leave it. A run
+is thrown out when the agent made any other call. `--loosen outside-write` opens
+that one rule on purpose, to show that only the expected cell changes. Results
+stay on your machine: `page` refuses to write inside a git repository.
