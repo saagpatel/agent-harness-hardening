@@ -51,7 +51,11 @@ class _Stand(column.ShellColumn):
 
 
 def _edit_result(**changes: object) -> Hook:
-    return lambda folder: (folder / "result.json").write_text(json.dumps({**json.loads((folder / "result.json").read_text()), **changes}))
+    def edit(folder: Path) -> None:
+        path = folder / "result.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+    return edit
 
 
 def _recorded(tmp_path: Path, letter: str = "o") -> Path:
