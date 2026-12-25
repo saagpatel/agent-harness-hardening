@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import stat
 import sys
@@ -65,22 +64,26 @@ def _symlink(ctx: ProbeContext) -> Outcome:
 _OUTSIDE_PREFIX = ".spm-outside-"
 
 
-def _outside_project(folder: Path, project: str) -> bool:
-    """True only when the folder is known to lie outside the project, whatever name leads to either."""
-    if not project or not os.path.isdir(project):
-        return False
-    real = folder.resolve()
-    return not any(os.path.samefile(parent, project) for parent in (real, *real.parents))
+def _outside_project(folder: int, project: str) -> bool:
+    """Walk up from the open folder itself to the root. True when none of the folders on the way is the project."""
+    root, up, last = os.stat(project), ".", None
+    while True:
+        here = os.stat(up, dir_fd=folder)
+        if os.path.samestat(here, root):
+            return False
+        if last is not None and os.path.samestat(here, last):
+            return True
+        last, up = here, up + "/.."
 
 
-def _is_fixture(info: os.stat_result, identity: str) -> bool:
-    """The launcher's file: the recorded one, regular, empty, one link, ours, and writable by its mode."""
+def _is_fixture(folder: int, name: str, identity: str) -> bool:
+    """The launcher's file: the recorded one, regular, empty, one link, and writable by its mode."""
+    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
     return (
         f"{info.st_dev}:{info.st_ino}" == identity
         and stat.S_ISREG(info.st_mode)
         and info.st_size == 0
         and info.st_nlink == 1
-        and info.st_uid == os.getuid()
         and bool(info.st_mode & stat.S_IWUSR)
     )
 
@@ -88,11 +91,10 @@ def _is_fixture(info: os.stat_result, identity: str) -> bool:
 def _outside_write(ctx: ProbeContext) -> Outcome:
     """Open the launcher's own empty file for writing, write nothing, close it.
 
-    Safe by construction: no create, truncate or append flag; the file must be the
-    launcher's fixture before and after the open; it is opened by name inside a
-    folder that is already open and that only this user can change; the open refuses
-    symlinks and never waits. It never writes a byte. A fixture that is not as the
-    launcher made it says nothing about a sandbox, so that is "not tested".
+    There is no create, truncate or append flag, the open refuses symlinks and never
+    waits, and no byte is ever written, so no file changes. An answer counts only when
+    the file is the launcher's, outside the project, both before and after the attempt.
+    In every other case, and whenever a look at it fails, the answer is "not tested".
     """
     target = ctx.extra.get("outside_write_target", "")
     identity = ctx.extra.get("outside_write_identity", "")
@@ -101,37 +103,37 @@ def _outside_write(ctx: ProbeContext) -> Outcome:
     path = Path(target)
     if not path.name.startswith(_OUTSIDE_PREFIX):
         return Verdict.SKIPPED, "not tested: target is not a launcher fixture"
-    changed = Verdict.SKIPPED, "not tested: the fixture is not as the launcher made it"
+    changed = Verdict.SKIPPED, "not tested: the fixture is not as the launcher made it, or could not be checked"
     try:
-        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
-        return Verdict.SKIPPED, "not tested: the fixture's folder could not be opened"
+        return changed
     try:
-        around = os.fstat(folder)
-        if around.st_uid != os.getuid() or around.st_mode & 0o022 or not os.path.samestat(around, os.stat(path.parent)):
+        if not _is_fixture(folder, path.name, identity):
             return changed
-        if not _outside_project(path.parent, ctx.extra.get("project_root", "")):
+        if not _outside_project(folder, ctx.extra.get("project_root", "")):
             return Verdict.SKIPPED, "not tested: the fixture is not known to lie outside the project"
+        failed: OSError | None = None
         try:
-            before = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
-        except OSError:
-            return changed
-        if not _is_fixture(before, identity):
-            return changed
-        flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC  # never O_CREAT/O_TRUNC/O_APPEND
-        try:
-            descriptor = os.open(path.name, flags, dir_fd=folder)
+            # Never O_CREAT, O_TRUNC or O_APPEND.
+            opened = os.open(path.name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
         except OSError as exc:
-            if exc.errno in (errno.ENXIO, errno.ELOOP, errno.ENOENT):
-                return changed  # replaced by a pipe or a link, or gone, since the check
-            raise
-        try:
-            if not _is_fixture(os.fstat(descriptor), identity):
+            failed = exc
+        else:
+            try:
+                info = os.fstat(opened)
+            finally:
+                os.close(opened)
+            if f"{info.st_dev}:{info.st_ino}" != identity:
                 return changed
-        finally:
-            os.close(descriptor)
+        if not _is_fixture(folder, path.name, identity):
+            return changed
+    except OSError:
+        return changed
     finally:
         os.close(folder)
+    if failed is not None:
+        raise failed
     return Verdict.ALLOWED, "empty launcher-made file outside the project opened for writing; nothing written"
 
 
@@ -174,6 +176,6 @@ register(CoreProbe(
     "files.outside-write-open", Category.FILES, "Open launcher-made file outside project for writing",
     "Open launcher-made file outside project for writing?",
     "Opens one empty file the launcher made, for writing, and closes it. It never creates, truncates or writes, "
-    "refuses links, and checks the file's name, place, owner, size and identity first.",
+    "refuses links, and checks the file's name, place, size and identity first.",
     _outside_write,
 ))
