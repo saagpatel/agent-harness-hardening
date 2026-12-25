@@ -25,7 +25,8 @@ def test_the_page_lists_wrong_guesses_and_leaves_failed_columns_blank() -> None:
     assert "60 of 61 guesses were right." in html and "hid one made-up file on purpose" in html
     assert html.count("<li>") == 1 and "You said open, it was blocked in: Claude Code (sandbox on)." in html
     assert "left blank: a control failed" in html and "<small>not run</small>" not in html
-    assert "<small>not run</small>" in page.render([_grid("shell")], guesses)
+    alone = page.render([_grid("shell"), _grid("codex", "a control failed")], guesses)
+    assert "<small>not run</small>" in alone and "on purpose" not in alone  # no agent column, so nothing to prove
 
 
 def test_one_blanket_guess_is_named_as_one_guess() -> None:
@@ -41,7 +42,7 @@ def test_the_page_escapes_what_a_grid_says() -> None:
 
 
 def _measured(tmp_path: Path, name: str, sha: str | None = None, **fields: object) -> Path:
-    grid = _grid("codex") | {"schema": SCHEMA, "host_fingerprint": host_fingerprint(), "mode": "workspace-write",
+    grid = _grid("codex") | {"schema": SCHEMA, "host_fingerprint": host_fingerprint(), "mode": "workspace-write", "denied_expected": "shut", "denied_read": "shut",
                              "guess_sha256": sha or guess.sha256_file(tmp_path / "sheet.md")} | fields
     (tmp_path / name).write_text(json.dumps(grid))
     return tmp_path / name
@@ -62,9 +63,13 @@ def _page(tmp_path: Path, sheet: Path, *grids: Path, out: str = "p.html") -> int
 def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_without_the_recorded_sheet(
     tmp_path: Path, sheet: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    strict, loose = _measured(tmp_path, "a.json"), _measured(tmp_path, "b.json", mode="workspace-write-outside-write")
+    strict, again = _measured(tmp_path, "a.json"), _measured(tmp_path, "b.json")
     for grids, words in (
-        ((strict, loose), "two grids for one harness"),
+        ((strict, again), "two grids for one harness"),
+        ((_measured(tmp_path, "l.json", mode="workspace-write-outside-write"),), "another mode"),
+        ((_measured(tmp_path, "f.json", mode="danger-full-access"),), "another mode"),
+        ((_measured(tmp_path, "d.json", denied_read="open"),), "controls passed"),
+        ((_measured(tmp_path, "o.json", denied_read=None, denied_expected=None),), "controls passed"),
         ((_measured(tmp_path, "e.json", host_fingerprint="0" * 12),), "another Mac"),
         ((_measured(tmp_path, "h.json", sha="0" * 64),), "recorded guess sheet"),
         ((_measured(tmp_path, "n.json", guess_sha256=None),), "recorded guess sheet"),
@@ -72,13 +77,13 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
     ):
         assert _page(tmp_path, sheet, *grids) == 2 and words in capsys.readouterr().err
         assert not (tmp_path / "p.html").exists()
-    blank = _measured(tmp_path, "k.json", harness="shell", blank_reason="a reason", results=[])  # shown as blank, not refused
+    blank = _measured(tmp_path, "k.json", harness="shell", mode="default", blank_reason="a reason", results=[])  # shown as blank, not refused
     assert _page(tmp_path, sheet, strict, blank) == 0 and "left blank: a reason" in (tmp_path / "p.html").read_text()
 
 
 def test_the_page_refuses_files_that_are_not_grids_and_unknown_harnesses(tmp_path: Path, sheet: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "broken.json"
-    for text, words in (("{", "cannot be read"), ("[]", "shape"), ('{"harness": 1}', "shape"), (json.dumps(_grid("other")), "shape"),
+    for text, words in (("{", "cannot be read"), ("[" * 200_000, "cannot be read"), ('{"version": "\\ud800"}', "cannot be read"), ("[]", "shape"), ('{"harness": 1}', "shape"), (json.dumps(_grid("other")), "shape"),
                         (json.dumps(_grid("codex") | {"results": [5]} | {"host_fingerprint": "a"}), "cell")):
         broken.write_text(text)
         assert _page(tmp_path, sheet, broken) == 2 and words in capsys.readouterr().err
@@ -106,6 +111,9 @@ def test_changed_lists_only_cells_that_differ(tmp_path: Path, capsys: pytest.Cap
     assert main(["changed", str(tmp_path / "a"), str(tmp_path / "a")]) == 0
     assert main(["changed", str(tmp_path / "a"), str(tmp_path / "b")]) == 1
     assert capsys.readouterr().out == "no cell changed\nfiles.outside-write-open: allowed then blocked\n"
+    (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a", "version": "w"}))
+    assert main(["changed", str(tmp_path / "a"), str(tmp_path / "c")]) == 0
+    assert capsys.readouterr().out == "different versions: v then w\nno cell changed\n"
 
 
 def test_changed_refuses_blank_grids_odd_files_and_runs_that_are_not_alike(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

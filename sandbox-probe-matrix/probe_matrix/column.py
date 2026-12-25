@@ -339,7 +339,8 @@ def load_grid(path: Path) -> dict[str, Any]:
     """A grid file as this program writes it, or a refusal in plain words."""
     try:
         grid = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        json.dumps(grid, ensure_ascii=False).encode()  # half a character could not be printed or written later
+    except (OSError, ValueError, RecursionError) as exc:
         raise guess.GuessError("a grid file cannot be read or is not JSON") from exc
     shapes = {"harness": str, "mode": str, "version": str, "host_fingerprint": str, "blank_reason": str, "results": list}
     if not isinstance(grid, dict) or any(not isinstance(grid.get(key), kind) for key, kind in shapes.items()):
@@ -365,6 +366,8 @@ def _changed(first: Path, second: Path) -> int:
     before, after = load_grid(first), load_grid(second)
     _comparable(before, after)
     one, two = verdict_table(before), verdict_table(after)
+    if before["version"] != after["version"]:
+        print(f"different versions: {before['version']} then {after['version']}")
     cells = [t for t in sorted(one | two) if one.get(t) != two.get(t)]
     print("\n".join(f"{t}: {one.get(t, 'missing')} then {two.get(t, 'missing')}" for t in cells) or "no cell changed")
     return 1 if cells else 0
@@ -381,6 +384,10 @@ def _page(parsed: argparse.Namespace) -> int:
             raise guess.GuessError("a grid was not measured with the recorded guess sheet: measure it again with --guess-sheet")
         if grid["host_fingerprint"] != host_fingerprint():
             raise guess.GuessError("a grid was measured on another Mac: the page says it shows this one")
+        if grid["mode"] != page.MODES[grid["harness"]]:
+            raise guess.GuessError("a grid is from another mode, such as a loosened run: the page shows the strict columns only")
+        if not grid["blank_reason"] and (not grid.get("denied_read") or grid["denied_read"] != grid.get("denied_expected")):
+            raise guess.GuessError("a grid does not show that its controls passed: measure it again")
         if not grid["blank_reason"] and sorted(r["probe_id"] for r in grid["results"]) != guess.expected_ids():
             raise guess.GuessError("a grid does not hold exactly the expected list of tests")
     html = page.render(grids, guess.validate(parsed.guess_sheet.read_text()))

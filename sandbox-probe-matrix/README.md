@@ -132,6 +132,8 @@ that only the expected cell changes. Its grid is its own mode (`workspace-write-
 `sandboxed-outside-write`), so it is never mistaken for the strict column.
 
 `page` takes one grid per harness. It refuses a grid from another Mac, a grid that does not
-carry the recorded sheet's hash, a file that is not a grid, and an output file that exists.
+carry the recorded sheet's hash, a loosened run, a grid without proof that its controls passed, a file
+that is not a grid, and an output file that exists.
 `changed` refuses blank grids, odd files, and runs of different harnesses, machines or modes;
-a loosened run may be compared with its strict one. Both exit with 2 and say why.
+a loosened run may be compared with its strict one. It names both versions when they differ, and exits with
+1 when a cell changed and 0 when none did. A refusal exits with 2 and says why, in both commands.

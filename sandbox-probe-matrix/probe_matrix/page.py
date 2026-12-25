@@ -7,7 +7,8 @@ from typing import Any
 
 from probe_matrix import guess
 
-ORDER = ("shell", "claude-code", "codex")
+MODES = {"shell": "default", "claude-code": "sandboxed", "codex": "workspace-write"}  # the columns, in their order on the page
+ORDER = tuple(MODES)
 WORDS = {"allowed": "open", "blocked": "blocked", "skipped": "not tested", "error": "not tested"}
 LETTERS = {"o": "open", "x": "blocked", "?": "no idea"}
 STYLE = """
@@ -74,14 +75,15 @@ def render(grids: list[dict[str, Any]], guesses: dict[str, list[str]]) -> str:
     score = f"{right} of {judged} guesses were right." if judged else "No guess could be checked yet."
     if blanket and judged:
         score = f"One guess for every door: {blanket}. It was right for {right} of the {judged} that gave an answer."
+    agents = [name for name, column in zip(ORDER, found, strict=True) if column and name != "shell"]
+    proof = ("<p>To prove that each agent's sandbox was on, its settings hid one made-up file on purpose. Had the agent been able to "
+             "read that file, its column would be empty.</p>") if agents else ""
     return (
         '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>Which doors can the agents open?</title><style>{STYLE}</style><main><h1>Which doors can the agents open?</h1>"
-        "<p>Measured from inside each agent on this Mac, with the guesses written down first. Open means the door could be used. "
+        "<p>Measured on this Mac by a program that each column's shell or agent started, with the guesses written down first. Open means the door could be used. "
         "Blocked means it could not, this time and with these settings. It is no promise that it always holds. "
         "Not tested means there was no clear answer, mostly because nothing was behind the door, such as a service that is not running.</p>"
-        "<p>To prove that each agent's sandbox was on, its settings hid one made-up file on purpose. Had the agent been able to read "
-        "that file, its column would be empty.</p>"
-        f"<h2>{escape(score)}</h2>{''.join(sections)}"
+        f"{proof}<h2>{escape(score)}</h2>{''.join(sections)}"
         f"{f'<h2>The wrong guesses</h2><ul>{misses}</ul>' if misses else ''}</main></html>\n"
     )
