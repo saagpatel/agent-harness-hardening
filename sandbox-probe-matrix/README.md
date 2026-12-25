@@ -68,6 +68,7 @@ during the run could fake a column. It is not a defence against a hostile agent.
 
 Start it from a plain terminal, not from inside an agent. A column inherits any sandbox the
 launcher is in, so the launcher looks for one first and leaves the column blank if it finds a sign.
+Nothing is started then: the settings say so, and the version is `unknown`.
 It asks the kernel (macOS: is there any sandbox profile on this process; Linux: the
 no-new-privileges and seccomp marks, which containers set too), then writes a file in the home
 folder, reads `/etc/hosts` and opens a connection to itself on 127.0.0.1. No sign is not proof.
@@ -114,14 +115,16 @@ Results stay on your machine.
 Codex runs the measurement directly under `codex sandbox` with its built-in `:workspace`
 profile. Claude Code has no such command, so it is asked to run one fixed script, in Manual
 mode with the sandbox on and no way to leave it. A run is thrown out unless the transcript
-shows exactly one tool call, made by the agent itself with the Bash tool, running that script, and ends
-with the one event that says the run ended well. A transcript line that cannot be read is a refusal
+shows exactly one tool call, made by the agent itself with the Bash tool, running that script, then exactly
+one result, for that call and without an error, and ends with the one event that says the run ended well. A transcript line that cannot be read is a refusal
 too. So is any exit status other than 0, of either agent, even if a result was written.
 
 Each agent starts in a session of its own, and its whole process group is ended on every exit. A process that
 leaves this group is not. After a SIGKILL of the launcher the agent itself goes on: end it by hand.
 
-The version in the label comes from the same program, found once, asked with the same environment.
+The version in the grid comes from the same program, found once, asked with the same environment in the folder
+of the run, before and after it. If the two answers differ, the run is refused. An answer that is not a plain
+name and number is saved as `unknown`.
 Codex loads your own `config.toml` here too, so the profile of a run gets a random name that no table there
 can add to. Managed requirements do not apply to it.
 
@@ -133,8 +136,8 @@ column is refused. Unset the variable for the run: the proxy test then shows onl
 
 Each agent's own settings add exactly one sandbox rule to the column: deny reading the launcher's
 `control-denied` file (Codex: a permissions-profile entry; Claude Code:
-`sandbox.filesystem.denyRead`). The grid's label says so, and if the agent can still read the
-file, the column stays blank. `--loosen outside-write` adds one more rule on purpose, to show
+`sandbox.filesystem.denyRead`). The grid's settings name the rules that were passed, and if the agent
+can still read the file, the column stays blank. `--loosen outside-write` adds one more rule on purpose, to show
 that only the expected cell changes. It allows writing to the one empty file the launcher made for this
 run, not to the folder around it. If that file could not be made, nothing is opened and the cell is "not
 tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is

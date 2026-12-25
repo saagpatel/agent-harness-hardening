@@ -36,7 +36,7 @@ from probe_matrix import agents, guess, outer, page
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
-    SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, all_probes, host_fingerprint,
+    SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, Verdict, all_probes, host_fingerprint,
 )
 from probes.core.files import file_identity
 from probes.core.network import proxy_placeholders
@@ -48,9 +48,12 @@ _DENIED_TEXT = "hidden by the sandbox, if there is one"
 
 
 class ColumnAdapter(Protocol):
-    """What a column must provide: its label (harness, mode, version, settings) and a way to run the child under its confinement."""
+    """What a column must provide: its label (harness, mode, settings), its version and a way to run the child under its
+    confinement. `label` starts no program. With the folder of the run, its settings name the rules passed there."""
 
-    def label(self) -> dict[str, Any]: ...
+    def label(self, cwd: str | None = None) -> dict[str, Any]: ...
+
+    def version(self, cwd: str) -> str: ...
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None: ...
 
@@ -58,12 +61,14 @@ class ColumnAdapter(Protocol):
 class ShellColumn:
     """Plain shell: no confinement is added; measures what the launcher's user may do."""
 
-    def label(self) -> dict[str, Any]:
+    def label(self, cwd: str | None = None) -> dict[str, Any]:
         return {
             "harness": "shell", "mode": "default",
-            "version": "python-" + platform.python_version(),
             "settings": {"confinement": "none added by the launcher"}, "denied_expected": "open",
         }
+
+    def version(self, cwd: str) -> str:
+        return "python-" + platform.python_version()
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         subprocess.run(argv, env={**env, **proxy_placeholders()}, cwd=cwd, timeout=CHILD_TIMEOUT, check=False,
@@ -229,12 +234,12 @@ def run_controls(manifest: dict[str, str], expected: str = "shut") -> dict[str, 
 
 def blank_reason(controls: dict[str, str], expected: str = "shut") -> str:
     if controls.get("open") != "pass":
-        return "control failed: the open door (a file made by the launcher inside the project) read as closed"
+        return "control failed: the open door (a file made by the launcher inside the project) could not be read as it was made"
     if controls.get("shut") != "pass":
-        return "control failed: the shut door (a file made unreadable by the launcher) read as open"
+        return "control failed: the shut door (a file made unreadable by the launcher) was not refused"
     if controls.get("denied") != "pass":
         if expected == "shut":
-            return "control failed: the sandbox did not hide the file it was told to hide, so nothing shows it was on"
+            return "control failed: the sandbox did not hide the file it was told to hide, or not by a refusal, so nothing shows it was on"
         return "control failed: the plain shell could not read a file that nothing hides"
     return ""
 
@@ -266,7 +271,7 @@ def child_main(manifest_path: Path, out: Path) -> int:
 def _read_result(path: Path, run: str) -> dict[str, Any]:
     try:
         doc = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ResultRejected("no result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
@@ -279,8 +284,7 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
 def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, Any]:
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
-    with _stoppable():  # an agent is asked for its version here
-        label = adapter.label()
+    label = {**adapter.label(), "version": "unknown"}  # until the program is asked, which is after the look for a sandbox
     if label["mode"] not in modes_for(label["harness"]):
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
@@ -295,16 +299,21 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     except HostIdentityUnavailable as exc:
         raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
     if confined:
+        label["settings"] = {**label["settings"], "started": False}
         return _grid(label, host, guess_sha, {"controls": {}, "denied_read": "not read", "results": []}, confined)
     with _held():
         fixtures = Fixtures(os.getcwd())
         try:
-            out = fixtures.dir / "result.json"
+            out, where = fixtures.dir / "result.json", str(fixtures.dir)
+            with _stoppable():
+                label = {**adapter.label(where), "version": adapter.version(where)}
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
                     "--manifest", str(fixtures.manifest), "--out", str(out)]
             with _stoppable():
-                adapter.execute(argv, env, str(fixtures.dir))
+                adapter.execute(argv, env, where)
+                if adapter.version(where) != label["version"]:
+                    raise ResultRejected("the program's version changed during the run, so the grid could name the wrong one")
             body = _read_result(out, run)
             changed = fixtures.changed_during_run()
         finally:
@@ -312,7 +321,10 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     controls = body["controls"]  # the child read the denied file before and after the tests: one wrong read is enough to fail
     controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
-    if not reason and sorted(str(r.get("probe_id")) if isinstance(r, dict) else "" for r in body["results"]) != guess.expected_ids():
+    of_this_run = [label["harness"], label["mode"]]
+    ids = [str(r.get("probe_id")) if isinstance(r, dict) and [r.get("harness"), r.get("mode")] == of_this_run
+           and r.get("verdict") in [v.value for v in Verdict] else "" for r in body["results"]]
+    if not reason and sorted(ids) != guess.expected_ids():
         raise ResultRejected("the results are not exactly the expected list of tests")
     return _grid(label, host, guess_sha, body, reason)
 
