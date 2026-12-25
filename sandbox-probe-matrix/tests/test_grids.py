@@ -61,9 +61,10 @@ def test_a_row_with_one_odd_field_is_refused_by_the_check_and_by_the_report(tmp_
     grid["results"][0] = grid["results"][0] | change
     with pytest.raises(ResultRejected):
         check_grid(grid)
-    if change not in ({"probe_id": "x"}, {"category": "keychain"}):  # the report also shows tests that are not registered here
-        (tmp_path / "g").write_text(json.dumps(grid))
-        assert main(["report", "--grid", str(tmp_path / "g")]) == 2 and "cannot be used" in capsys.readouterr().err
+    for shown in (grid, compact(grid)):
+        (tmp_path / "g").write_text(json.dumps(shown))  # in the simpler format a test that is not known here is let through
+        code = 0 if shown is not grid and change == {"probe_id": "x"} else 2
+        assert main(["report", "--grid", str(tmp_path / "g")]) == code and ("cannot be used" in capsys.readouterr().err) == (code == 2)
 
 
 @pytest.mark.parametrize("change", [
@@ -72,11 +73,24 @@ def test_a_row_with_one_odd_field_is_refused_by_the_check_and_by_the_report(tmp_
     {"controls": PASSED | {"shut": "fail"}}, {"controls": PASSED | {"x": "pass"}}, {"denied_expected": "x", "denied_read": "x"}, {"denied_read": "shut"}, {"denied_read": "error"},
     {"blank_reason": None}, {"blank_reason": "a reason"}, {"blank_reason": "a\nb", "results": []}, {"results": []}, {"results": {}}, {"results": [5]},
     {"blank_reason": "a reason", "results": [], "controls": {}}, {"blank_reason": "a reason", "results": [], "denied_read": "x"},
-    {"guess_sha256": None}, {"guess_sha256": "0" * 63}, {"guess_sha256": int("1" * 64)}, {"one more": 1},
+    {"harness": "codex", "mode": "danger-full-access"}, {"denied_expected": "shut", "denied_read": "shut"}, {"guess_sha256": None}, {"guess_sha256": "0" * 63}, {"guess_sha256": int("1" * 64)}, {"one more": 1},
 ])
 def test_a_grid_with_one_odd_field_is_refused(change: dict[str, object]) -> None:
     with pytest.raises(ResultRejected):
         check_grid(whole() | change)
+
+
+@pytest.mark.parametrize(("harness", "mode"), [("codex", "workspace-write"), ("claude-code", "sandboxed"), ("codex", "danger-full-access"), ("codex", "read-only"), ("claude-code", "default")])
+def test_an_agent_must_have_been_kept_from_the_hidden_file_in_a_mode_that_columns_use(harness: str, mode: str) -> None:
+    if mode in ("workspace-write", "sandboxed"):
+        assert check_grid(whole(harness, mode))
+    else:
+        with pytest.raises(ResultRejected, match="does not know"):
+            check_grid(whole(harness, mode))
+    for reason in ("", "a reason"):
+        grid = whole(harness, mode) | {"denied_expected": "open", "denied_read": "open"}
+        with pytest.raises(ResultRejected):
+            check_grid(blank(grid, reason) if reason else grid)
 
 
 def test_a_missing_field_a_second_cell_deep_settings_and_no_grid_at_all_are_refused() -> None:
@@ -97,6 +111,8 @@ ODD: dict[str, Any] = {
     "a column with one row": lambda: whole() | {"results": whole()["results"][:1]}, "too late": lambda: compact(whole()) | {"generated_at": HUGE},
     "a time that is no time": lambda: compact(whole()) | {"generated_at": True},
     "no cells": lambda: compact(whole(), 0), "a cell twice": lambda: compact(whole()) | {"results": whole()["results"][:1] * 2}, "blank with a cell": lambda: compact(whole()) | {"blank_reason": "x"},
+    "a wrong category": lambda: compact(whole()) | {"results": [whole()["results"][0] | {"category": "keychain"}]}, "one field more": lambda: compact(whole()) | {"x": 1},
+    "a key twice in a whole list": lambda: json.dumps([compact(whole())]).replace('"mode": "default",', '"mode": "default", "mode": "default",', 1),
     "one grid twice": lambda: [compact(whole())] * 2, "another schema": lambda: compact(whole()) | {"schema": "spm/v0"}, "far too large": " " * (SIZE_LIMIT + 1),
     "an odd reason": lambda: compact(whole(), 0) | {"blank_reason": "\x1b[2J"}, "an odd host": lambda: compact(whole()) | {"host_fingerprint": "a" * 13},
 }

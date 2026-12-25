@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import importlib
 import os
 import signal
 import subprocess
@@ -60,6 +62,52 @@ def test_a_large_output_and_a_large_prompt_get_through_and_a_limit_holds(tmp_pat
     with pytest.raises(ResultRejected, match="printed more"):
         _run(HELPER + "\nwhile True: print('x' * 1000)", tmp_path)
     assert _gone(tmp_path / "pid")
+
+
+def test_the_status_is_true_although_a_parent_ignored_the_news_of_ended_children(tmp_path: Path) -> None:
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        for end, status in (("sys.exit(3)", 3), ("os.kill(os.getpid(), 9)", -9), ("sys.exit(0)", 0)):
+            assert _run(end, tmp_path)[0] == status and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+        assert _run("print(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)", tmp_path) == (0, b"True\n")
+    finally:
+        signal.signal(signal.SIGCHLD, before)
+
+
+def test_a_program_that_does_not_go_is_not_waited_for_without_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    real = process._watch
+    monkeypatch.setattr(process, "_watch", lambda proc, *rest: (started.append(proc), real(proc, *rest))[1])
+    monkeypatch.setattr(process, "END_LIMIT", 0.2)
+    monkeypatch.setattr(os, "killpg", lambda *_: None)  # as if it hung in the system itself
+    with pytest.raises(ResultRejected, match="could not be ended"):
+        _run("time.sleep(60)", tmp_path, timeout=0.5)
+    assert not signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    started[0].kill()
+    started[0].wait()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="kqueue is how macOS is asked")
+@pytest.mark.parametrize("raised", [True, False])
+def test_only_no_such_process_means_that_it_has_ended(monkeypatch: pytest.MonkeyPatch, raised: bool) -> None:
+    select: Any = importlib.import_module("select")  # a type check for Linux does not know these names
+
+    def answer(number: int) -> None:
+        class Queue:
+            def control(self, asked: list[Any], *_: int) -> list[Any]:
+                if raised:
+                    raise OSError(number, "x")
+                return [select.kevent(1, select.KQ_FILTER_PROC, select.KQ_EV_ERROR, 0, number)]
+
+            def close(self) -> None: ...
+
+        monkeypatch.setattr(select, "kqueue", Queue)
+
+    answer(errno.ESRCH)
+    assert process._has_ended(1)
+    answer(errno.EACCES)
+    with pytest.raises(PermissionError):
+        process._has_ended(1)
 
 
 def test_a_run_that_takes_too_long_is_ended_with_its_helpers(tmp_path: Path) -> None:

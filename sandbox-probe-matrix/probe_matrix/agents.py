@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from probe_matrix.grids import load_json
-from probe_matrix.process import run_in_own_group
+from probe_matrix.process import finished, run_in_own_group
 from probe_matrix.spec import ResultRejected
 from probes.core.network import PROXY, proxy_placeholders
 
@@ -69,14 +69,6 @@ def _version(program: str, cwd: str) -> Version:
     return Version(line if status == 0 and _VERSION.fullmatch(line) else "unknown", (status, said))
 
 
-def _finished(ended: tuple[int, bytes]) -> bytes:
-    """What an agent printed, if it ended well. One that failed or was killed may have left a result, but not a whole run."""
-    status, said = ended
-    if status != 0:
-        raise ResultRejected(f"the agent did not end normally ({'exit status' if status > 0 else 'signal'} {abs(status)}), so its run does not count")
-    return said
-
-
 def _write_script(argv: list[str], env: dict[str, str], cwd: str) -> None:
     """Agents hand a program only the variables they choose, so the run's own values travel in the script."""
     exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in env.items())
@@ -118,7 +110,7 @@ class CodexColumn(_AgentColumn):
 
     def execute(self, argv: list[str], env: dict[str, str], rules: Rules) -> None:
         _write_script(argv, env, rules.folder)
-        _finished(run_in_own_group(self.command(["/bin/sh", SCRIPT], rules), _agent_env(), rules.folder, AGENT_TIMEOUT))
+        finished(run_in_own_group(self.command(["/bin/sh", SCRIPT], rules), _agent_env(), rules.folder, AGENT_TIMEOUT))
 
 
 class ClaudeColumn(_AgentColumn):
@@ -155,7 +147,7 @@ class ClaudeColumn(_AgentColumn):
             raise ResultRejected("a proxy variable is set, and Claude Code cannot work through a placeholder: unset it for this run")
         _write_script(argv, env, rules.folder)
         prompt = f"Run this one command with the Bash tool, exactly once and exactly as written, then stop: sh {SCRIPT}"
-        check_one_sandboxed_run(_finished(run_in_own_group(self.command(rules), _agent_env(), rules.folder, AGENT_TIMEOUT, prompt.encode(), capture=True)))
+        check_one_sandboxed_run(finished(run_in_own_group(self.command(rules), _agent_env(), rules.folder, AGENT_TIMEOUT, prompt.encode(), capture=True)))
 
 
 def _agent_env() -> dict[str, str]:
