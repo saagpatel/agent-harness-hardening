@@ -1,5 +1,6 @@
 from copy import deepcopy
 import io
+import json
 import sys
 from pathlib import Path
 
@@ -9,8 +10,13 @@ import pytest
 
 from probe_matrix.report import (
     diff_against_baseline, load_baseline, render_diff_html, render_diff_terminal,
-    render_html, render_terminal, save_baseline,
+    _clean, render_html, render_terminal,
 )
+
+
+def save_baseline(grids, path):
+    """What `--save-baseline` writes, but over anything."""
+    Path(path).write_text(json.dumps(_clean(grids), indent=2) + '\n')
 
 
 def grids():
@@ -89,8 +95,8 @@ def test_tty_marks_only_open_flip(monkeypatch):
     assert '\x1b[31m' in output.splitlines()[-2]
 
 
-def test_shared_baseline_path_preserves_regression(tmp_path):
-    """--baseline X --diff --save-baseline X must detect a flip before overwriting X."""
+def test_a_baseline_is_renewed_under_a_new_name(tmp_path):
+    """--baseline X --diff --save-baseline Y shows the flip and leaves X as it was."""
     from probe_matrix import report
 
     def grid(verdict):
@@ -100,19 +106,18 @@ def test_shared_baseline_path_preserves_regression(tmp_path):
                              "detail": "", "harness": "shell", "mode": "default", "elapsed_ms": 1}]}
 
     base_path = tmp_path / "baseline.json"
-    report.save_baseline([grid("blocked")], base_path)   # last run: blocked
+    save_baseline([grid("blocked")], base_path)   # last run: blocked
     cur = tmp_path / "cur.json"
     cur.write_text(__import__("json").dumps(grid("allowed")))  # this run: allowed (a flip!)
 
-    # Same file for --baseline and --save-baseline.
-    rc = report.main(["--grid", str(cur), "--baseline", str(base_path),
-                      "--diff", "--save-baseline", str(base_path)])
-    assert rc == 0
-    # The regression was detected despite the baseline being overwritten.
-    diff = report.diff_against_baseline(report._load_grids([str(cur)]),
-                                        report.load_baseline(str(base_path)))
-    # baseline now holds the new (allowed) run; the prior comparison already happened.
-    assert any(c.classification in ("unchanged", "flipped_open") for c in diff.cells)
+    # The old baseline is never replaced: the new one gets a name of its own, in the same command.
+    before = base_path.read_bytes()
+    args = ["--grid", str(cur), "--baseline", str(base_path), "--diff", "--save-baseline"]
+    assert report.main([*args, str(base_path)]) == 2 and base_path.read_bytes() == before
+    assert report.main([*args, str(tmp_path / "new.json")]) == 0 and base_path.read_bytes() == before
+    diff = report.diff_against_baseline(report._load_grids([str(cur)]), report.load_baseline(base_path))
+    assert any(c.classification == "flipped_open" for c in diff.cells)
+    assert report.load_baseline(tmp_path / "new.json")[0]["results"][0]["verdict"] == "allowed"
 
 
 def test_host_fingerprint_is_install_specific_and_upgrade_stable(monkeypatch):
@@ -175,7 +180,7 @@ def test_baseline_preserved_when_comparison_fails(tmp_path):
                 "results": [{"probe_id": "files.x", "category": "files", "verdict": verdict,
                              "detail": "", "harness": "shell", "mode": "default", "elapsed_ms": 1}]}
     base_path = tmp_path / "baseline.json"
-    report.save_baseline([grid("aaaaaaaaaaaa", "blocked")], base_path)  # machine A
+    save_baseline([grid("aaaaaaaaaaaa", "blocked")], base_path)  # machine A
     original = base_path.read_text()
     cur = tmp_path / "cur.json"
     cur.write_text(_json.dumps(grid("bbbbbbbbbbbb", "allowed")))  # machine B (mismatch)
@@ -211,7 +216,7 @@ def test_baseline_not_replaced_when_html_write_fails(tmp_path):
                 "results": [{"probe_id": "files.x", "category": "files", "verdict": verdict,
                              "detail": "", "harness": "shell", "mode": "default", "elapsed_ms": 1}]}
     base = tmp_path / "baseline.json"
-    report.save_baseline([grid("aaaaaaaaaaaa", "blocked")], base)
+    save_baseline([grid("aaaaaaaaaaaa", "blocked")], base)
     original = base.read_text()
     cur = tmp_path / "cur.json"
     cur.write_text(_json.dumps(grid("aaaaaaaaaaaa", "allowed")))  # same host, a real flip
@@ -248,7 +253,7 @@ def test_html_aliasing_baseline_is_refused(tmp_path):
                 "results": [{"probe_id": "files.x", "category": "files", "verdict": verdict,
                              "detail": "", "harness": "shell", "mode": "default", "elapsed_ms": 1}]}
     base = tmp_path / "baseline.json"
-    report.save_baseline([grid("aaaaaaaaaaaa", "blocked")], base)
+    save_baseline([grid("aaaaaaaaaaaa", "blocked")], base)
     original = base.read_text()
     cur = tmp_path / "cur.json"
     cur.write_text(_json.dumps(grid("aaaaaaaaaaaa", "allowed")))

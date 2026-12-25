@@ -1,4 +1,4 @@
-"""What `report` and `run` write: whole files, never over anything but an old baseline, and nothing after a refusal."""
+"""What `report` and `run` write: whole new files, never over anything, and nothing after a refusal."""
 
 from __future__ import annotations
 
@@ -13,208 +13,182 @@ import pytest
 from probe_matrix import cli, files, report
 from probe_matrix.cli import main
 
+from .test_report import save_baseline
+
 
 def _grid(verdict: str = "allowed", mode: str = "default", host: str = "a" * 12) -> dict[str, Any]:
-    row = {"probe_id": "files.hosts-read", "category": "files", "verdict": verdict, "detail": "", "harness": "shell", "mode": mode, "elapsed_ms": 1}
-    return {"schema": "spm/v1", "generated_at": 1.0, "harness": "shell", "mode": mode, "host_fingerprint": host, "results": [row]}
+    harness, mode = ("shell", mode) if mode == "default" else ("codex", "read-only")
+    row = {"probe_id": "files.hosts-read", "category": "files", "verdict": verdict, "detail": "", "harness": harness, "mode": mode, "elapsed_ms": 1}
+    return {"schema": "spm/v1", "generated_at": 1.0, "harness": harness, "mode": mode, "host_fingerprint": host, "results": [row]}
 
 
 @pytest.fixture(autouse=True)
 def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    Path("g").write_text(json.dumps(_grid()))
-    Path("dry").write_text(json.dumps(_grid("skipped")))
+    for name, grids in (("g", _grid()), ("dry", _grid("skipped")), ("dry2", _grid("skipped", "other")), ("unsure", _grid("error", "other")), ("far", _grid(mode="other", host="b" * 12)),
+                        ("nothing", []), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
+        Path(name).write_text(json.dumps(grids))
+    save_baseline([_grid("blocked")], "base")
     Path("note").write_text("mine")
-    report.save_baseline([_grid("blocked")], "base")
-
-
-def _all() -> dict[str, tuple[bytes, int]]:
-    return {path.name: (path.read_bytes() if path.is_file() else b"", path.lstat().st_mode) for path in Path.cwd().iterdir()}
-
-
-def _odd_places() -> None:
+    Path("empty").touch()
     Path("link").symlink_to("g")
     Path("loose").symlink_to("nothing there")
-    os.link("g", "hard")
     Path("folder").mkdir()
-    Path("empty").touch()
     os.mkfifo("pipe")
-    Path("page").write_text("<!doctype html>\n<html><head><title>Probe matrix</title></head>mine</html>")
-    Path("tagged").write_text('{"schema": "spm/v1"}')
-    Path("stock").write_text('["laptop", "monitor"]')
-    Path("nothing").write_text("[]")
-    Path("grids").write_text(json.dumps([_grid() | {"results": [_grid()["results"][0] | {"detail": "said"}]}]))
-    Path("columns").write_text(json.dumps([_grid() | {"controls": {}, "version": "1", "blank_reason": ""}]))
-    Path("far").write_text(json.dumps(_grid(mode="other", host="b" * 12)))
-    report.save_baseline([_grid()], "locked")
-    Path("locked").chmod(0o444)
-    Path("half").write_text('[{"schema": "spm/v1"}]')
-    Path("dry2").write_text(json.dumps(_grid("skipped", "other")))
-    Path("unsure").write_text(json.dumps(_grid("error", "other")))
 
 
-ALL_TAKEN = ["g", "note", "base", "link", "loose", "hard", "folder", "empty", "pipe", "page", "tagged", "dry"]
+def _all() -> dict[str, tuple[bytes, int, int]]:
+    return {str(path): (path.read_bytes() if path.is_file() else b"", path.lstat().st_mode, path.lstat().st_ino) for path in Path.cwd().rglob("*")}
 
 
-@pytest.mark.parametrize("place", [*ALL_TAKEN, "/dev/zero", "/dev/stdout"])
-@pytest.mark.parametrize("command", [["report", "--grid", "g", "--html"], ["run", "--dry-run", "--out"]])
-def test_a_page_and_a_run_grid_need_a_free_place(command: list[str], place: str, capsys: pytest.CaptureFixture[str]) -> None:
-    _odd_places()
+COMMANDS = [["report", "--grid", "g", "--html"], ["report", "--grid", "g", "--save-baseline"], ["run", "--dry-run", "--out"]]
+command_ = pytest.mark.parametrize("command", COMMANDS)
+
+
+@command_
+@pytest.mark.parametrize("place", ["g", "note", "base", "list", "link", "loose", "folder", "empty", "pipe", "/dev/zero", "/dev/../dev/null"])
+def test_a_place_that_is_taken_is_refused_before_any_work(command: list[str], place: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cli, "run_cell", lambda *_, **__: pytest.fail("measured"))
     before = _all()
     assert main([*command, place]) == 2
     out, err = capsys.readouterr()
-    assert out == "" and "already exists" in err and err.count("\n") == 1 and _all() == before
+    assert out == "" and err.count("\n") == 1 and _all() == before and "already exists" in err
 
 
-@pytest.mark.parametrize("command", [["report", "--grid", "g", "--html"], ["run", "--dry-run", "--out"]])
-def test_a_place_that_is_no_place_is_refused_before_any_work(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+@command_
+def test_a_place_that_cannot_hold_a_file_is_refused_before_any_work(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(cli, "run_cell", lambda *_, **__: pytest.fail("measured"))
     before = _all()
-    for place in ("missing/new", "missing/../note", "note/new", "missing/../new"):
-        assert main([*command, place]) == 2 and _all() == before
+    for place in ("missing/new", "missing/../note", "missing/../new", "note/new", "new/", "/dev/null/", "folder/", "..", ""):
+        assert main([*command, place]) == 2, place
         out, err = capsys.readouterr()
-        assert out == "" and err.count("\n") == 1
+        assert out == "" and err.count("\n") == 1 and str(Path.cwd()) not in err and _all() == before
+
+    def without(*_: object, **__: object) -> None:
+        raise OSError(45, "Operation not supported")
+
+    monkeypatch.setattr(files.os, "link", without)  # a disk without hard links
+    assert main([*command, "new"]) == 2 and capsys.readouterr().out == "" and _all() == before
 
 
-def test_a_free_place_gets_the_whole_file_and_the_name_for_nowhere_gets_nothing() -> None:
+@command_
+def test_a_free_place_gets_the_whole_file_and_the_name_for_nowhere_gets_nothing(command: list[str]) -> None:
     Path("plain").touch()
-    assert main(["report", "--grid", "g", "--html", "page"]) == main(["run", "--dry-run", "--out", "run"]) == 0
-    assert "<table>" in Path("page").read_text() and json.loads(Path("run").read_text())["schema"] == "spm/v1"
-    assert Path("page").stat().st_mode == Path("run").stat().st_mode == Path("plain").stat().st_mode and Path("page").stat().st_nlink == 1
     before = _all()
-    assert main(["report", "--grid", "g", "--html", "/dev/null"]) == main(["run", "--dry-run", "--out", "/dev/null"]) == 0 and _all() == before
-    assert main(["report", "--grid", "g", "--html", "/dev/../dev/null"]) == 2  # only that one name
+    assert main([*command, "/dev/null"]) == 0 and _all() == before
+    assert main([*command, "new"]) == 0 and set(_all()) - set(before) == {str(Path("new").absolute())}
+    text, mode = Path("new").read_text(), Path("new").stat().st_mode & 0o777
+    if "--save-baseline" in command:
+        assert report.load_baseline("new") and mode == 0o600
+    else:
+        assert text.endswith(("</html>", "}\n")) and mode == Path("plain").stat().st_mode & 0o777
 
 
-def test_a_file_that_appears_during_the_run_survives(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    real = files._part
+@command_
+def test_a_file_that_appears_meanwhile_survives(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    real = files._write
 
-    def late(*given: Any) -> str:
-        part = real(*given)
-        Path("new").write_text("someone else's")
-        return part
+    def late(folder: int, name: str, *rest: Any) -> None:
+        real(folder, name, *rest)
+        if name == "part":
+            Path("new").write_text("someone else's")
 
-    monkeypatch.setattr(files, "_part", late)
-    for args in (["run", "--dry-run", "--out", "new"], ["report", "--grid", "g", "--html", "new"], ["report", "--grid", "g", "--save-baseline", "new"]):
-        Path("new").unlink(missing_ok=True)
-        before = _all()
-        assert main(args) == 2 and "already exists" in capsys.readouterr().err
-        assert _all() == before | {"new": (b"someone else's", Path("new").lstat().st_mode)}
-
-
-@pytest.mark.parametrize(("grids", "place", "words"), [
-    (["g"], "g", "would replace a grid"), (["g"], "link", "would replace a grid"), (["g"], "hard", "would replace a grid"),
-    (["dry"], "base", "every grid an answer"), (["g", "dry2"], "base", "every grid an answer"), (["unsure"], "base", "every grid an answer"), (["nothing"], "base", "needs a grid"),
-    *((["g"], place, "is not a baseline") for place in ("note", "dry", "empty", "page", "tagged", "stock", "nothing", "half", "grids", "columns")),
-    (["g"], "locked", "write-protected"), (["g", "far"], "base", "different machines"),
-    *((["g"], place, "not a regular file") for place in ("folder", "pipe", "/dev/zero")), (["g"], "loose", "leads nowhere"),
-    *((["g"], place, "could not be written") for place in ("note/base", "missing/../base", "missing/../new", "sub/", "..")),
-])
-def test_a_baseline_replaces_nothing_but_a_baseline(grids: list[str], place: str, words: str, capsys: pytest.CaptureFixture[str]) -> None:
-    _odd_places()
+    monkeypatch.setattr(files, "_write", late)
     before = _all()
-    assert main(["report", *(word for name in grids for word in ("--grid", name)), "--save-baseline", place, "--html", "new"]) == 2
-    out, err = capsys.readouterr()
-    assert out == "" and words in err and err.count("\n") == 1 and str(Path.cwd()) not in err and _all() == before
+    assert main([*command, "new"]) == 2 and "already exists" in capsys.readouterr().err
+    assert Path("new").read_text() == "someone else's" and set(_all()) - set(before) == {str(Path("new").absolute())}
 
 
-def test_a_grid_from_stdin_is_not_replaced_by_its_baseline() -> None:
-    before = _all()
-    for name in ("g", "base"):
-        for extra in ([], ["--grid", "/dev/fd/0"]):
-            with open(name, "rb") as handle:
-                done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", *extra, "--save-baseline", name], stdin=handle, capture_output=True)
-            assert done.returncode == 2 and b"would replace a grid" in done.stderr and _all() == before
-
-
-def test_a_baseline_goes_through_a_link_and_keeps_its_mode_and_a_new_one_is_private(capsys: pytest.CaptureFixture[str]) -> None:
-    Path("base").chmod(0o640)
-    Path("link").symlink_to("base")
-    assert main(["report", "--grid", "g", "--baseline", "link", "--diff", "--save-baseline", "link"]) == 0
-    assert Path("link").is_symlink() and "allowed" in Path("base").read_text() and Path("base").stat().st_mode & 0o777 == 0o640
-    for place in ("new", "sub/deep/new"):
-        assert main(["report", "--grid", "g", "--save-baseline", place]) == 0
-        assert Path(place).stat().st_mode & 0o777 == 0o600 and report.load_baseline(place)
-    older = json.loads(Path("base").read_text())
-    del older[0]["blank_reason"]
-    Path("base").write_text(json.dumps(older))
-    assert main(["report", "--grid", "g", "--save-baseline", "base"]) == 0  # one of an older version
-    before = _all()
-    assert main(["report", "--grid", "g", "--save-baseline", "same", "--html", "same"]) == 2 and "name the same file" in capsys.readouterr().err
-    assert _all() == before
-
-
-@pytest.mark.parametrize("change", ["other file", "same length", "longer", "gone", "link", "folder"])
-def test_an_old_baseline_that_changes_before_the_rename_is_not_replaced(change: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    real, base = files._part, Path("base")
-    old = base.read_bytes()
-
-    def meddling(*given: Any) -> str:
-        part = real(*given)
-        if change == "same length":
-            base.write_bytes(old[::-1])
-            os.utime(base, ns=(1, 1))
-        elif change == "longer":
-            base.write_bytes(old + b" ")
-        else:
-            base.unlink()
-            if change == "other file":
-                base.write_bytes(old)
-            elif change == "link":
-                base.symlink_to("note")
-            elif change == "folder":
-                base.mkdir()
-        return part
-
-    monkeypatch.setattr(files, "_part", meddling)
-    assert main(["report", "--grid", "g", "--save-baseline", "base"]) == 2
-    assert "Traceback" not in capsys.readouterr().err and not list(Path.cwd().glob(".spm-part-*")) and Path("note").read_text() == "mine"
-    if change in ("other file", "longer"):
-        assert base.read_bytes().startswith(old)
-
-
-def test_a_baseline_that_changes_while_it_is_read_is_not_replaced() -> None:
-    def accepts(path: str) -> bool:
-        Path(path).write_text("something new")
-        return True
-
-    with pytest.raises(files.Refused):
-        files.target_for("base", accepts)
-
-
-def test_a_failed_write_leaves_the_old_file_and_no_other(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    before = _all()
-
+@command_
+def test_a_write_that_fails_leaves_nothing_and_a_folder_of_someone_else_stays(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def full(*_: object, **__: object) -> None:
         raise OSError(28, "No space left on device")
 
-    for step in ("replace", "link", "fsync"):
-        with monkeypatch.context() as patch:
-            patch.setattr(files.os, step, full)
-            for args in (["report", "--grid", "g", "--save-baseline", "base"], ["report", "--grid", "g", "--html", "page"], ["run", "--dry-run", "--out", "run"]):
-                if (step == "replace") == ("base" in args) or step == "fsync":
-                    assert main(args) == 2 and _all() == before and "Traceback" not in capsys.readouterr().err
-
-
-def test_a_part_file_of_someone_else_is_never_removed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(files.secrets, "token_hex", lambda _: "x")
-    Path(".spm-part-x").write_text("someone else's")
     before = _all()
-    for args in (["report", "--grid", "g", "--save-baseline", "base"], ["report", "--grid", "g", "--html", "page"], ["run", "--dry-run", "--out", "run"]):
-        assert main(args) == 2 and _all() == before
+    with monkeypatch.context() as patch:
+        patch.setattr(files.os, "fsync", full)
+        assert main([*command, "new"]) == 2 and _all() == before
+    monkeypatch.setattr(files.secrets, "token_hex", lambda _: "x")
+    Path(".spm-part-x").mkdir()
+    Path(".spm-part-x/kept").write_text("someone else's")
+    before = _all()
+    assert main([*command, "new"]) == 2 and _all() == before and "Traceback" not in capsys.readouterr().err
 
 
-def test_a_comparison_needs_one_machine_and_a_column_in_common(capsys: pytest.CaptureFixture[str]) -> None:
-    for grids, words in (([_grid(mode="other")], "in common"), ([_grid(mode="other", host="b" * 12)], "in common"), ([_grid(host="b" * 12)], "cross-host")):
-        Path("now").write_text(json.dumps(grids))
-        assert main(["report", "--grid", "now", "--baseline", "base", "--diff"]) == 2 and words in capsys.readouterr().err
-    report.save_baseline([_grid("blocked"), _grid(mode="other", host="b" * 12)], "old")  # an older version saved such a one
-    assert main(["report", "--grid", "g", "--baseline", "old", "--diff"]) == 0
+def test_a_private_folder_that_is_swapped_is_neither_used_nor_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = os.mkdir
+
+    def swapped(name: Any, mode: int = 0o777, **more: Any) -> None:
+        real(name, 0o777, **more)
+        os.chmod(name, 0o777)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files.os, "mkdir", swapped)
+        with pytest.raises(PermissionError):
+            files.write_new("new", "text")
+    assert not Path("new").exists() and len(list(Path.cwd().glob(".spm-part-*"))) == 1
+    real_write = files._write
+
+    def moved(folder: int, name: str, *rest: Any) -> None:
+        real_write(folder, name, *rest)
+        own = next(path for path in Path.cwd().glob(".spm-part-*") if any(path.iterdir()))
+        own.rename("moved")
+        own.mkdir()
+
+    monkeypatch.setattr(files, "_write", moved)
+    files.write_new("new", "text")
+    assert Path("new").read_text() == "text" and not any(Path("moved").iterdir()) and len(list(Path.cwd().glob(".spm-part-*"))) == 2
+
+
+@pytest.mark.parametrize(("args", "words"), [
+    (["--save-baseline", "new", "--html", "new"], "name the same file"), (["--save-baseline", "new", "--html", "./folder/../new"], "name the same file"),
+    (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"),
+    (["--grid", "unsure", "--save-baseline", "new"], "every grid an answer"), (["--grid", "far", "--save-baseline", "new"], "different machines"),
+    *(([*option, name], "") for option in (["--grid"], ["--baseline"], ["--diff", "--baseline"]) for name in ("late", "half", "stock", "note", "empty", "missing", "folder")),
+    (["--baseline", "nothing"], "list of grids"), (["--baseline", "nothing", "--save-baseline", "nothing"], "list of grids"), (["--diff"], "requires"),
+])
+def test_a_refused_report_is_one_line_and_changes_nothing(args: list[str], words: str) -> None:
+    before = _all()
+    extra = [] if "--html" in args else ["--html", "page"]
+    done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "g", *args, *extra], capture_output=True, text=True)
+    assert (done.returncode, done.stdout, done.stderr.count("\n")) == (2, "", 1) and words in done.stderr and str(Path.cwd()) not in done.stderr and _all() == before
+
+
+def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[str]) -> None:
+    before = _all()
+    assert main(["report", "--grid", "nothing", "--save-baseline", "new"]) == 2 and _all() == before
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_names_that_the_disk_takes_for_one_are_one_place() -> None:
+    folds = Path("NOTE").exists()
+    assert files.same_place("new", "NEW") == folds and not files.same_place("new", "folder/new") and not files.same_place("/dev/null", "/dev/null")
+
+
+@pytest.mark.parametrize("closed", ["reader gone", "not open"])
+@command_
+def test_an_output_that_nobody_reads_is_one_line_and_no_new_baseline(command: list[str], closed: str) -> None:
+    before = _all()
+    reader, writer = os.pipe()
+    os.close(reader)
+    args = [sys.executable, "-m", "probe_matrix", *(command[:-1] if command[0] == "run" else [*command, "new"])]
+    if closed == "not open":
+        args = ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *args]
+    done = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE, text=True)
+    os.close(writer)
+    assert (done.returncode, done.stderr.count("\n")) == (2, 1) and _all() == before
 
 
 def test_a_text_that_the_terminal_cannot_show_is_one_line_and_changes_nothing() -> None:
     Path("odd").write_text(json.dumps(_grid() | {"blank_reason": "caf\u00e9", "results": []}))
     before = _all()
-    done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "odd", "--html", "new"], capture_output=True,
-                          env={**os.environ, "PYTHONIOENCODING": "ascii"})
+    done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "odd", "--html", "new"], capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"})
     assert done.returncode == 2 and b"cannot show" in done.stderr and done.stderr.count(b"\n") == 1 and _all() == before
+
+
+def test_a_comparison_needs_a_shared_column_from_one_machine(capsys: pytest.CaptureFixture[str]) -> None:
+    for grids, words in (([_grid(mode="other")], "in common"), ([_grid(mode="other", host="b" * 12)], "in common"), ([_grid(host="b" * 12)], "cross-host")):
+        Path("now").write_text(json.dumps(grids))
+        assert main(["report", "--grid", "now", "--baseline", "base", "--diff"]) == 2 and words in capsys.readouterr().err
+    save_baseline([_grid("blocked"), _grid(mode="other", host="b" * 12)], "old")  # an older version saved such a one
+    assert main(["report", "--grid", "g", "--baseline", "old", "--diff"]) == 0
