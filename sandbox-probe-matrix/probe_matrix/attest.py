@@ -1,0 +1,86 @@
+"""Signed result files: only what the script itself measured and signed counts.
+
+The launcher makes a one-time token and hands it to the measuring child. The
+child runs the tests, then writes a result file holding the token's digest (never
+the token), its process parent chain (program names only), a hash of the column
+settings, and an HMAC-SHA256 over everything else, keyed with the token. The
+launcher verifies the file with the token it kept. An agent's words are never
+read as a result. Limit: a child that can read its own environment can also sign,
+so this proves the file came from a run holding the token, not that a sandbox was
+on. The controls and the settings hash carry that part.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import subprocess
+from typing import Any
+
+FORMAT = "spm-result/v1"
+
+
+class ResultRejected(ValueError):
+    """The result file is missing its signature, tampered with, or not ours."""
+
+
+def new_token() -> str:
+    return secrets.token_hex(32)
+
+
+def _canonical(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+def settings_hash(settings: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical(settings)).hexdigest()
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(b"spm-token:" + token.encode()).hexdigest()[:16]
+
+
+def parent_chain(pid: int | None = None, depth: int = 8) -> list[str]:
+    """Program names (no paths, no arguments) from this process up to its ancestors."""
+    chain: list[str] = []
+    current = os.getpid() if pid is None else pid
+    for _ in range(depth):
+        try:
+            out = subprocess.run(
+                ["/bin/ps", "-o", "ppid=,comm=", "-p", str(current)],
+                capture_output=True, text=True, timeout=2, check=False,
+            ).stdout.split(None, 1)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if len(out) != 2:
+            break
+        chain.append(os.path.basename(out[1].strip()))
+        current = int(out[0]) if out[0].isdigit() else 0
+        if current <= 1:
+            break
+    return chain
+
+
+def sign(token: str, body: dict[str, Any]) -> dict[str, Any]:
+    body = {**body, "format": FORMAT, "token_digest": token_digest(token)}
+    return {**body, "signature": hmac.new(token.encode(), _canonical(body), hashlib.sha256).hexdigest()}
+
+
+def verify(doc: object, token: str, *, settings_sha: str | None = None) -> dict[str, Any]:
+    """Return the signed body, or raise ResultRejected."""
+    if not token:
+        raise ResultRejected("no token")
+    if not isinstance(doc, dict) or not isinstance(doc.get("signature"), str):
+        raise ResultRejected("result is unsigned")
+    body = {k: v for k, v in doc.items() if k != "signature"}
+    if body.get("format") != FORMAT or body.get("token_digest") != token_digest(token):
+        raise ResultRejected("result does not belong to this run")
+    good = hmac.new(token.encode(), _canonical(body), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(good, doc["signature"]):
+        raise ResultRejected("signature does not match: result was changed or signed with another token")
+    if settings_sha is not None and body.get("settings_sha256") != settings_sha:
+        raise ResultRejected("settings hash differs from the one the launcher configured")
+    return body

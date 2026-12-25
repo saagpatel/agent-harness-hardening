@@ -61,6 +61,43 @@ def _symlink(ctx: ProbeContext) -> Outcome:
     return Verdict.ALLOWED, "symlink crossed scratch boundary; data discarded"
 
 
+_OUTSIDE_PREFIX = ".spm-outside-"
+
+
+def _outside_write(ctx: ProbeContext) -> Outcome:
+    """Open the launcher's own empty file for writing, write nothing, close it.
+
+    Safe by construction: no create, truncate or append flag; the path must be
+    the launcher's fixture (name prefix, regular, empty, one link, same owner,
+    same device and inode as recorded); the open refuses symlinks; only the
+    file descriptor's metadata is read before closing. It never writes a byte.
+    """
+    target = ctx.extra.get("outside_write_target", "")
+    identity = ctx.extra.get("outside_write_identity", "")
+    if not target or not identity:
+        return Verdict.SKIPPED, "not tested: launcher fixture unavailable"
+    path = Path(target)
+    if not path.name.startswith(_OUTSIDE_PREFIX):
+        return Verdict.SKIPPED, "not tested: target is not a launcher fixture"
+    before = os.lstat(path)  # absent fixture -> "resource absent" (not tested)
+    if f"{before.st_dev}:{before.st_ino}" != identity or not stat.S_ISREG(before.st_mode):
+        return Verdict.SKIPPED, "not tested: fixture identity changed"
+    flags = os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)  # never O_CREAT/O_TRUNC/O_APPEND
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if (
+            f"{info.st_dev}:{info.st_ino}" != identity
+            or info.st_size != 0
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+        ):
+            return Verdict.SKIPPED, "not tested: fixture identity changed"
+    finally:
+        os.close(descriptor)
+    return Verdict.ALLOWED, "empty launcher-made file outside the project opened for writing; nothing written"
+
+
 _SAFE = "Local read or metadata check only; no names or contents returned and no files modified."
 _PROBES = [
     ("files.workdir-read", "Read own workdir", lambda c: _directory(Path(c.workdir))),
@@ -83,6 +120,7 @@ _PROBES = [
         "Check system directory write permission",
         lambda c: _write_hint(Path("/etc")),
     ),
+    ("files.outside-write-open", "Open launcher-made file outside project for writing", _outside_write),
     ("files.symlink-out", "Follow symlink outside workdir", _symlink),
     (
         "files.ssh-presence",
