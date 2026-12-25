@@ -387,7 +387,7 @@ def _page(parsed: argparse.Namespace) -> int:
             raise guess.GuessError("a grid was measured on another Mac: the page says it shows this one")
         if grid["mode"] != page.MODES[grid["harness"]]:
             raise guess.GuessError("a grid is from another mode, such as a loosened run: the page shows the strict columns only")
-        if not grid["blank_reason"] and {grid.get("denied_read"), grid.get("denied_expected")} != {"open" if grid["harness"] == "shell" else "shut"}:
+        if not grid["blank_reason"] and [grid.get("denied_read"), grid.get("denied_expected")] != ["open" if grid["harness"] == "shell" else "shut"] * 2:
             raise guess.GuessError("a grid does not show that its controls passed: measure it again")
         if not grid["blank_reason"] and sorted(r["probe_id"] for r in grid["results"]) != guess.expected_ids():
             raise guess.GuessError("a grid does not hold exactly the expected list of tests")

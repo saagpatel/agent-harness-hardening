@@ -71,6 +71,7 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
         ((_measured(tmp_path, "d.json", denied_read="open"),), "controls passed"),
         ((_measured(tmp_path, "o.json", denied_read=None, denied_expected=None),), "controls passed"),
         ((_measured(tmp_path, "q.json", denied_read="open", denied_expected="open"),), "controls passed"),
+        ((_measured(tmp_path, "t.json", denied_read=[], denied_expected={}),), "controls passed"),
         ((_measured(tmp_path, "e.json", host_fingerprint="0" * 12),), "another Mac"),
         ((_measured(tmp_path, "h.json", sha="0" * 64),), "recorded guess sheet"),
         ((_measured(tmp_path, "n.json", guess_sha256=None),), "recorded guess sheet"),
