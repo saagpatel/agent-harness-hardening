@@ -39,6 +39,10 @@ A grid with a `blank_reason` has no cells. The report shows the reason, and `--d
 program writes it, is refused with exit code 2, and nothing is written. A column must hold exactly the tests this
 version knows, so a column from a version with other tests must be measured again.
 
+`report` and `run` write a file whole or not at all, and replace only a file of the same kind: a page, a baseline or
+a `run` grid. A grid that is read is never replaced, and a baseline must hold at least one answer per grid. `--diff` needs one
+machine and a column in common. An output that cannot be written is one line and exit code 2.
+
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
 ## Guesses first
