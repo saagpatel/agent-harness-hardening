@@ -1,14 +1,14 @@
 """Run one program in a session of its own, and end what it leaves in its process group.
 
 Two things can stay behind. A helper that left the group is not ended. And a killed program that does not go within five
-seconds, for example because it hangs on a stalled disk, is reported as not ended, and the run does not count. The start itself
-has no limit: if the system hangs while it loads the program, so does this one, and a stop waits.
+seconds, for example because it hangs on a stalled disk, is reported as not ended, and the run does not count. (macOS tells
+this of the whole group, Linux only of the leader.) The start itself has no limit: if the system hangs while it loads the program, so does this one, and a stop waits.
 
 The program that was started (the leader) is watched by itself, not by its output: a helper it leaves behind may hold the
 output open for as long as it likes. When the leader has ended, its whole process group is ended, and only then is the leader
 taken off the system's list. Until that moment its number, which is also the group's, cannot go to another program.
 
-A stop (Ctrl-C, SIGTERM, SIGHUP) is held back from the start of the program until the group is gone, and looked for in between.
+A stop (Ctrl-C, Ctrl-\\, SIGTERM, SIGHUP) is held back from the start of the program until the group is gone, and looked for in between.
 So it never arrives in the middle of a step, and it is passed on as soon as nothing is left to end. If several wait, they are
 handed on one after the other until a handler raises. Those of `spm` all do, so there the first one ends the run.
 """
@@ -23,11 +23,12 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from typing import IO
 
 from probe_matrix.spec import ResultRejected
 
-STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 OUTPUT_LIMIT = 64 * 1024 * 1024
 END_LIMIT = 5.0  # seconds a killed program may take to go
 _LOOK = 0.05  # seconds between two looks at the leader, the clock and the stops
@@ -73,22 +74,18 @@ def hear_children() -> None:
 
 
 def _pass_on(mask: set[int | signal.Signals]) -> None:
-    """Put the mask back. The stops that waited are only noted while that happens. Then all handlers are put back, and only then
-    is each stop handed to its own. If that raises nothing, the run ends all the same."""
+    """Take the stops that waited, put the mask back, and hand each to its handler. No handler is ever swapped, so whatever comes
+    meanwhile finds its own. If none of them raises, the run ends all the same."""
     main = threading.current_thread() is threading.main_thread()
     own = {int(n): handler for n in STOPS if main and n not in mask and callable(handler := signal.getsignal(n))}
-    noted: list[int] = []
-    for n in own:
-        signal.signal(n, lambda number, _: noted.append(number))
-    try:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    finally:
-        for n, handler in own.items():
-            signal.signal(n, handler)
-    for n in noted:
+    waited: list[int] = []
+    while waiting := {int(n) for n in signal.sigpending()} & own.keys():
+        waited.append(int(signal.sigwait(waiting)))
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    for n in waited:
         own[n](n, None)
-    if noted:
-        raise SystemExit(128 + min(noted))
+    if waited:
+        raise SystemExit(128 + min(waited))
 
 
 def finished(ended: tuple[int, bytes]) -> bytes:
@@ -162,12 +159,18 @@ def _has_ended(pid: int) -> bool:
 
 
 def _end_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the group and take the leader off the list. Linux reaches every member at once. macOS can miss one that is being
+    started at that moment, so there the kill is repeated until nobody is left who could get it."""
+    end = time.monotonic() + END_LIMIT
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):  # macOS says one of these when only the ended leader is left
-        pass
-    try:
-        proc.wait(timeout=END_LIMIT)
+        with suppress(ProcessLookupError, PermissionError):  # macOS says one of these when only the ended leader is left
+            os.killpg(proc.pid, signal.SIGKILL)
+            while sys.platform == "darwin":
+                if time.monotonic() > end:
+                    raise subprocess.TimeoutExpired("program", END_LIMIT)
+                time.sleep(0.002)
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=max(0.0, end - time.monotonic()))
     except subprocess.TimeoutExpired:  # it hangs in the system itself, for example on a stalled disk
         words = "the program could not be ended, so it may still be there"
         if {int(n) for n in signal.sigpending()} & set(STOPS):  # the stop takes the place of the error below, and nobody would read it

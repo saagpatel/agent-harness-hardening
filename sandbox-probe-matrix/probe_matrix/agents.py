@@ -143,7 +143,8 @@ class ClaudeColumn(_AgentColumn):
         return {"sandbox": sandbox, "permissions": {"allow": [f"Bash(sh {SCRIPT})"]}}
 
     def label(self, rules: Rules | None = None) -> dict[str, Any]:
-        settings = {**self.settings(rules, names=True), "permission_mode": "manual", "setting_sources": "none but managed settings, if there are any"}
+        settings = {**self.settings(rules, names=True), "permission_mode": "manual", "model": self.model,
+                    "setting_sources": "none but managed settings, if there are any"}
         if rules:
             settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
             if self.loosen and not rules.opened:
