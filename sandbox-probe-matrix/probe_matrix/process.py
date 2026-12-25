@@ -1,4 +1,7 @@
-"""Run one program in a session of its own, and leave nothing of it behind.
+"""Run one program in a session of its own, and end what it leaves in its process group.
+
+Two things can stay behind. A helper that left the group is not ended. And a killed program that does not go within five
+seconds, for example because it hangs on a stalled disk, is reported as not ended, and the run does not count.
 
 The program that was started (the leader) is watched by itself, not by its output: a helper it leaves behind may hold the
 output open for as long as it likes. When the leader has ended, its whole process group is ended, and only then is the leader
@@ -18,9 +21,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
-from types import FrameType
 from typing import IO
 
 from probe_matrix.spec import ResultRejected
@@ -34,14 +34,11 @@ _LOOK = 0.05  # seconds between two looks at the leader, the clock and the stops
 def run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, timeout: float, prompt: bytes | None = None,
                      capture: bool = False) -> tuple[int, bytes]:
     """The leader's exit status and what was printed until it ended, as bytes. Error output is never read. Raises
-    TimeoutExpired, or ResultRejected if more than OUTPUT_LIMIT is printed. The group is ended in every case."""
-    seen: set[int] = set()
+    TimeoutExpired, or ResultRejected if more than OUTPUT_LIMIT is printed, or if the group was killed and the leader is
+    still there after END_LIMIT seconds. A kill is sent to the group in every case."""
+    hear_children()
     said = bytearray()
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
-    # If the news of an ended child is ignored, as a parent may have set it, the system forgets how the child ended.
-    deaf = threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
-    if deaf:
-        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     try:
         watched = {int(n) for n in STOPS if n not in mask and signal.getsignal(n) != signal.SIG_IGN}
         proc = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True, bufsize=0,
@@ -60,31 +57,36 @@ def run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, timeout: fl
                 if pipe:
                     pipe.close()
     finally:
-        if deaf:
-            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-        with _noted(seen, {n for n in STOPS if n not in mask}):
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a stop that waited is raised here
-    if seen:  # its handler came back without raising anything
-        raise SystemExit(128 + min(seen))
+        _pass_on(mask)
     return proc.returncode, bytes(said)
 
 
-@contextmanager
-def _noted(seen: set[int], numbers: set[signal.Signals]) -> Iterator[None]:
-    """Note each stop that is delivered in this block, whenever it came, and call its own handler as usual."""
-    own = {n: handler for n in numbers if callable(handler := signal.getsignal(n))} if threading.current_thread() is threading.main_thread() else {}
+def hear_children() -> None:
+    """A parent may have set that the news of ended children is ignored, and a program inherits that. The system then forgets
+    how a child ended, and Python takes every end for a good one. So put the usual back, for this program and its children."""
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("the end of a child cannot be known: SIGCHLD is ignored, and only the main thread can change that")
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
-    def note(number: int, frame: FrameType | None) -> None:
-        seen.add(number)
-        own[signal.Signals(number)](number, frame)
 
+def _pass_on(mask: set[int | signal.Signals]) -> None:
+    """Put the mask back. The stops that waited are only noted while that happens. Then all handlers are put back, and only then
+    is each stop handed to its own. If that raises nothing, the run ends all the same."""
+    main = threading.current_thread() is threading.main_thread()
+    own = {int(n): handler for n in STOPS if main and n not in mask and callable(handler := signal.getsignal(n))}
+    noted: list[int] = []
     for n in own:
-        signal.signal(n, note)
+        signal.signal(n, lambda number, _: noted.append(number))
     try:
-        yield
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     finally:
         for n, handler in own.items():
             signal.signal(n, handler)
+    for n in noted:
+        own[n](n, None)
+    if noted:
+        raise SystemExit(128 + min(noted))
 
 
 def finished(ended: tuple[int, bytes]) -> bytes:
