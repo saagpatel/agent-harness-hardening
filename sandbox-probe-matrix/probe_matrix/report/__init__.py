@@ -69,7 +69,8 @@ def _clean(grids: list[Grid]) -> list[Grid]:
         fingerprint = grid['host_fingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{12}', fingerprint):
             raise ValueError('invalid host fingerprint')
-        reason = grid.get('blank_reason') or ''
+        reason = grid.get('blank_reason')
+        reason = '' if reason is None else reason
         if type(grid['results']) is not list or type(reason) is not str or (reason and grid['results']):
             raise ValueError('a grid needs a list of results, or a reason why it was left blank')
         results: list[Grid] = []

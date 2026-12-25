@@ -39,7 +39,7 @@ A grid with a `blank_reason` has no cells. The report shows the reason, and `--d
 
 `report --html`, `report --save-baseline` and `run --out` write a new file and never replace anything: a link, a folder, a
 pipe, a device and an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. The folder
-must exist. The file is made before any work and filled at the end. If something fails it is removed; if `spm` is killed, an
+must exist. The file is made before anything is measured or printed, and filled at the end. If something fails it is removed; if `spm` is killed, an
 empty or unfinished file can stay. To renew a baseline, save it under a new name and then move it. The old one may be compared
 in the same command:
 

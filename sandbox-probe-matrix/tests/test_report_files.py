@@ -27,7 +27,7 @@ def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     for name, grids in (("g", _grid()), ("dry", _grid("skipped")), ("dry2", _grid("skipped", "other")), ("unsure", _grid("error", "other")), ("far", _grid(mode="other", host="b" * 12)),
                         ("nothing", []), ("odd results", _grid(mode="other") | {"results": {}}), ("two lines", _grid(mode="other") | {"results": [], "blank_reason": "one\ntwo"}),
-                        ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
+                        ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("odd reason", _grid(mode="other") | {"blank_reason": False}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
         Path(name).write_text(json.dumps(grids))
     save_baseline([_grid("blocked")], "base")
     Path("note").write_text("mine")
@@ -139,7 +139,7 @@ def test_a_failed_page_leaves_no_new_baseline_and_a_failed_baseline_no_page(monk
 @pytest.mark.parametrize(("args", "words"), [
     (["--save-baseline", "new", "--html", "new"], "name the same file"), (["--save-baseline", "new", "--html", "./folder/../new"], "name the same file"),
     (["--grid", "nothing"], "empty list"), (["--grid", "odd results"], "list of results"), (["--baseline", "odd results", "--diff"], "list of grids"),
-    (["--grid", "two lines", "--save-baseline", "new"], "one two"), (["--grid", "blank with cells"], "list of results"),
+    (["--grid", "two lines", "--save-baseline", "new"], "one two"), (["--grid", "blank with cells"], "list of results"), (["--grid", "odd reason", "--save-baseline", "new"], "list of results"),
     (["--diff", "--baseline", "other test"], "no test in common"),
     (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"),
     (["--grid", "unsure", "--save-baseline", "new"], "every grid an answer"), (["--grid", "far", "--save-baseline", "new"], "different machines"),

@@ -1,7 +1,7 @@
 """Put a new file in its place, never over anything that is there.
 
 The system makes the file only if the name is free: an empty file, a link, a folder, a pipe and a device count as taken. It is
-made before any work, so a place that cannot be used is refused at once, and it is filled at the end. If something fails, it is
+made before anything is measured or printed, so a place that cannot be used costs nothing, and it is filled at the end. If something fails, it is
 removed, but only while it is still the one made here. Two limits: a program that is killed leaves the file empty or unfinished,
 and between the look at the file and its removal another program could still put its own there.
 """
