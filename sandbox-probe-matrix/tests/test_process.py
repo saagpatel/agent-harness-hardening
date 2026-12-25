@@ -46,8 +46,14 @@ def test_a_helper_that_holds_the_output_open_is_ended_and_not_waited_for(tmp_pat
 
 
 def _alive(group: int) -> list[str]:
-    listed = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, check=True).stdout
-    return [line for line in listed.splitlines() if line.split()[0] == str(group) and not {"Z", "E"} & set(line.split()[1])]
+    """Who of the group is there and not ending. On Linux the kill has reached everyone, but a few may need a moment to go."""
+    end = time.monotonic() + 5  # far less than the helpers would sleep
+    while True:
+        listed = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, check=True).stdout
+        found = [line for line in listed.splitlines() if line.split()[0] == str(group) and not {"Z", "E", "X"} & set(line.split()[1])]
+        if not found or sys.platform == "darwin" or time.monotonic() > end:
+            return found
+        time.sleep(0.05)
 
 
 def test_a_group_that_is_starting_programs_is_ended_as_a_whole(tmp_path: Path) -> None:
