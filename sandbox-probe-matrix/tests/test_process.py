@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import FrameType
+from typing import Any
+
+import pytest
+from probe_matrix import process
+from probe_matrix.spec import ResultRejected
+
+ENV = {"PATH": "/usr/bin:/bin"}
+
+
+def _run(script: str, cwd: Path, timeout: float = 60, prompt: bytes | None = None) -> tuple[int, bytes]:
+    return process.run_in_own_group([sys.executable, "-c", "import os, signal, subprocess, sys, time\n" + script], ENV, str(cwd), timeout, prompt, capture=True)
+
+
+def _gone(pidfile: Path) -> bool:
+    for _ in range(100):
+        try:
+            os.kill(int(pidfile.read_text()), 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+HELPER = "open('pid', 'w').write(str(subprocess.Popen(['/bin/sleep', '60']).pid)); "
+
+
+@pytest.mark.parametrize(("end", "status"), [("sys.exit(0)", 0), ("sys.exit(3)", 3), ("os.kill(os.getpid(), 9)", -9), ("os.kill(os.getpid(), 15)", -15)])
+def test_a_helper_that_holds_the_output_open_is_ended_and_not_waited_for(tmp_path: Path, end: str, status: int) -> None:
+    began = time.monotonic()
+    assert _run(HELPER + "print('done', flush=True); " + end, tmp_path) == (status, b"done\n")
+    assert time.monotonic() - began < 30 and _gone(tmp_path / "pid")
+
+
+def test_a_helper_outside_the_group_is_not_waited_for(tmp_path: Path) -> None:
+    away = "open('pid', 'w').write(str(subprocess.Popen(['/bin/sleep', '60'], start_new_session=True).pid)); print('done')"
+    try:
+        began = time.monotonic()
+        assert _run(away, tmp_path) == (0, b"done\n") and time.monotonic() - began < 30
+    finally:
+        os.kill(int((tmp_path / "pid").read_text()), signal.SIGKILL)
+
+
+def test_a_large_output_and_a_large_prompt_get_through_and_a_limit_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    large = b"x" * 3_000_000  # more than any pipe holds, in both directions at once
+    assert _run("sys.stdout.write(sys.stdin.read())", tmp_path, prompt=large) == (0, large)
+    assert _run("print('no')", tmp_path, prompt=large) == (0, b"no\n")  # it never reads the prompt
+    assert _run("os.close(0); time.sleep(0.5); print('no')", tmp_path, prompt=large) == (0, b"no\n")
+    assert _run("print(repr(sys.stdin.read()))", tmp_path, prompt=b"") == (0, b"''\n")
+    monkeypatch.setattr(process, "OUTPUT_LIMIT", 100_000)
+    with pytest.raises(ResultRejected, match="printed more"):
+        _run(HELPER + "\nwhile True: print('x' * 1000)", tmp_path)
+    assert _gone(tmp_path / "pid")
+
+
+def test_a_run_that_takes_too_long_is_ended_with_its_helpers(tmp_path: Path) -> None:
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run(HELPER + "time.sleep(60)", tmp_path, timeout=3)
+    assert _gone(tmp_path / "pid")
+
+
+def test_the_leader_stays_on_the_systems_list_until_its_group_is_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real, states = os.killpg, []
+
+    def killing(group: int, number: int) -> None:
+        states.append(subprocess.run(["ps", "-o", "stat=", "-p", str(group)], capture_output=True, text=True).stdout.strip()[:1])
+        real(group, number)
+
+    monkeypatch.setattr(os, "killpg", killing)
+    assert _run("print('done')", tmp_path) == (0, b"done\n") and states == ["Z"]
+
+
+def _raise(number: int, _frame: FrameType | None) -> None:
+    raise SystemExit(128 + number)
+
+
+def _at_start(patch: pytest.MonkeyPatch, stop: Callable[[], None]) -> None:
+    real = process._watch
+
+    def watching(proc: Any, *rest: Any) -> Any:
+        """It runs with its helper, and nobody has looked at it yet."""
+        while not (pidfile := Path("pid")).exists() or not pidfile.read_text():
+            time.sleep(0.02)
+        stop()
+        return real(proc, *rest)
+
+    patch.setattr(process, "_watch", watching)
+
+
+def _at_cleanup(patch: pytest.MonkeyPatch, stop: Callable[[], None]) -> None:
+    real = os.killpg
+    patch.setattr(os, "killpg", lambda *a: (stop(), real(*a))[1])
+
+
+def _at_reaping(patch: pytest.MonkeyPatch, stop: Callable[[], None]) -> None:
+    real = subprocess.Popen.wait
+    patch.setattr(subprocess.Popen, "wait", lambda *a, **k: (stop(), real(*a, **k))[1])
+
+
+@pytest.mark.parametrize("number", process.STOPS)
+@pytest.mark.parametrize("moment", [_at_start, _at_cleanup, _at_reaping])
+def test_a_stop_at_any_moment_is_passed_on_after_everything_is_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: Any, number: int) -> None:
+    monkeypatch.chdir(tmp_path)
+    before = signal.signal(number, _raise)
+    try:
+        moment(monkeypatch, lambda: os.kill(os.getpid(), number))
+        wait = "time.sleep(60)" if moment is _at_start else "print('done')"
+        with pytest.raises(SystemExit) as stopped:
+            _run(HELPER + wait, tmp_path)
+        assert stopped.value.code == 128 + number and _gone(tmp_path / "pid")
+        assert not signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    finally:
+        signal.signal(number, before)
+
+
+def test_a_handler_that_raises_nothing_still_ends_the_run_and_an_ignored_stop_does_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _at_start(monkeypatch, lambda: os.kill(os.getpid(), signal.SIGHUP))
+    before = signal.signal(signal.SIGHUP, lambda *_: None)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            _run(HELPER + "time.sleep(60)", tmp_path)
+        assert stopped.value.code == 129
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        assert _run("print('done')", tmp_path) == (0, b"done\n")
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_a_program_that_cannot_start_leaves_the_stops_as_they_were_and_a_started_one_can_be_stopped(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        process.run_in_own_group([str(tmp_path / "absent")], ENV, str(tmp_path), 5)
+    assert not signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    assert _run("print(len(signal.pthread_sigmask(signal.SIG_BLOCK, ())))", tmp_path) == (0, b"0\n")
