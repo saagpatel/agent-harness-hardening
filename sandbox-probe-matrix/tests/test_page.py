@@ -71,7 +71,7 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
     for grids, words in (
         ((strict, again), "two grids for one harness"),
         ((_measured(tmp_path, "l.json", mode="workspace-write-outside-write"),), "another mode"),
-        ((_measured(tmp_path, "f.json", mode="danger-full-access"),), "another mode"),
+        ((_measured(tmp_path, "f.json", mode="danger-full-access"),), "does not know"),
         ((_measured(tmp_path, "d.json", denied_read="open"),), "controls passed"),
         ((_measured(tmp_path, "o.json", denied_read=None, denied_expected=None),), "shape"),
         ((_measured(tmp_path, "q.json", denied_read="open", denied_expected="open"),), "controls passed"),
@@ -148,7 +148,7 @@ def test_changed_refuses_blank_grids_odd_files_and_runs_that_are_not_alike(tmp_p
     shell.write_text(json.dumps(whole()))
     good, blank = made("g"), made("b", blank_reason="control failed: x", results=[])
     for bad, words in ((blank, "blank column"), (str(shell), "differ in harness"), (made("m", host_fingerprint="b" * 12), "host fingerprint"),
-                       (made("d", mode="read-only"), "differ in mode"), (made("u", harness="other"), "does not know"), (made("v", results="x"), "shape"), (made("c", denied_read="open"), "controls passed")):
+                       (made("d", mode="read-only"), "does not know"), (made("u", harness="other"), "does not know"), (made("v", results="x"), "shape"), (made("c", denied_read="open"), "controls passed")):
         assert main(["changed", good, bad]) == 2 and words in capsys.readouterr().err
     (tmp_path / "broken").write_text("{")
     assert main(["changed", good, str(tmp_path / "broken")]) == 2 and "cannot be read" in capsys.readouterr().err
@@ -169,5 +169,5 @@ def test_a_loosened_run_is_never_a_regression_against_the_strict_baseline() -> N
         row = {"probe_id": "files.outside-write-open", "category": "files", "verdict": verdict, "detail": "", "harness": "codex", "mode": mode, "elapsed_ms": 1}
         return {"schema": SCHEMA, "generated_at": 1.0, "harness": "codex", "mode": mode, "host_fingerprint": "a" * 12, "results": [row]}
 
-    diff = diff_against_baseline([full("workspace-write-outside-write", "allowed")], [full("workspace-write", "blocked")])
+    diff = diff_against_baseline([full("workspace-write-outside-write", "allowed"), full("workspace-write", "blocked")], [full("workspace-write", "blocked")])
     assert "flipped_open" not in {c.classification for c in diff.cells}

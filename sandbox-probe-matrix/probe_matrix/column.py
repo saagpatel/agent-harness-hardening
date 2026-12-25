@@ -34,8 +34,8 @@ from typing import Any, Protocol, TextIO
 
 from probe_matrix import agents, guess, outer, page
 from probe_matrix.grids import check_grid, controls_are_whole, load_json, read_json
-from probe_matrix.process import STOPS, run_in_own_group
-from probe_matrix.runner import ShellAdapter, _run, modes_for
+from probe_matrix.process import STOPS, finished, run_in_own_group
+from probe_matrix.runner import COLUMN_MODES, ShellAdapter, _run
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
     SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, all_probes, host_fingerprint,
@@ -78,7 +78,7 @@ class ShellColumn:
         return agents.Version("python-" + platform.python_version())
 
     def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
-        run_in_own_group(argv, {**env, **proxy_placeholders()}, rules.folder, CHILD_TIMEOUT)
+        finished(run_in_own_group(argv, {**env, **proxy_placeholders()}, rules.folder, CHILD_TIMEOUT))
 
 
 def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
@@ -289,7 +289,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
     label = {**adapter.label(), "version": "unknown"}  # until the program is asked, which is after the look for a sandbox
-    if label["mode"] not in modes_for(label["harness"]):
+    if label["mode"] not in COLUMN_MODES[label["harness"]]:
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)
@@ -353,23 +353,21 @@ def verdict_table(grid: dict[str, Any]) -> dict[str, str]:
 def load_grid(path: Path) -> dict[str, Any]:
     """A grid file as this program writes it, or a refusal in plain words."""
     try:
-        grid = check_grid(read_json(path))
+        return check_grid(read_json(path))
     except ResultRejected as exc:
         raise guess.GuessError(str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise guess.GuessError("a grid file cannot be read or is not JSON") from exc
-    if grid["denied_expected"] != ("open" if grid["harness"] == "shell" else "shut"):
-        raise guess.GuessError("a grid does not show that its controls passed: measure it again")
-    return grid
 
 
 def _comparable(first: dict[str, Any], second: dict[str, Any]) -> None:
-    """Two runs of one column on one Mac, both with answers. The loosened run of a mode may be compared to its strict one."""
+    """Two runs of one column on one Mac, both with answers. A harness has one mode for columns, and its loosened run, which may
+    be compared to the strict one. `check_grid` has refused every other mode."""
     for grid in (first, second):
         if grid["blank_reason"] or not grid["results"]:
             raise guess.GuessError("a blank column has no cells to compare: " + (grid["blank_reason"] or "no results"))
-    for key in ("harness", "host_fingerprint", "mode"):
-        if first[key].removesuffix("-" + agents.LOOSENED) != second[key].removesuffix("-" + agents.LOOSENED):
+    for key in ("harness", "host_fingerprint"):
+        if first[key] != second[key]:
             raise guess.GuessError(f"these two runs differ in {key.replace('_', ' ')}, so their cells are not comparable")
 
 

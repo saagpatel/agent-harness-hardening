@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
+from probe_matrix.files import NotOurs, may_replace, replace_file
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -31,6 +32,15 @@ def _report(argv: list[str]) -> int:
         print("reporter not installed: report.main(argv) is unavailable", file=sys.stderr)
         return 2
     return cast(Callable[[list[str]], int], entry)(argv)
+
+
+def _is_run_grid(data: bytes) -> bool:
+    """A grid of `spm run`. One of `spm column` has controls and is never replaced."""
+    try:
+        grid = json.loads(data)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(grid, dict) and grid.get("schema") == SCHEMA and "controls" not in grid
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -85,6 +95,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         probes = [probe]
     try:
         assert_safe_environment(args=args)
+        if parsed.out is not None:
+            may_replace(parsed.out, _is_run_grid)
         extra = {"keychain_enabled": "1"} if getattr(parsed, "enable_keychain", False) else None
         results = run_cell(parsed.harness, mode, probes, parsed.dry_run or parsed.run_dry_run, extra=extra)
         grid = {
@@ -97,10 +109,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         payload = json.dumps(grid, indent=2) + "\n"
         if parsed.out is not None:
-            parsed.out.write_text(payload, encoding="utf-8")
+            replace_file(parsed.out, payload)
         else:
             sys.stdout.write(payload)
-    except HostIdentityUnavailable as exc:
+    except (HostIdentityUnavailable, NotOurs) as exc:
         print(f"run failed: {exc}", file=sys.stderr)
         return 2
     except UnsafeEnvironment as exc:
