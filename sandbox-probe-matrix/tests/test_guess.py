@@ -185,7 +185,7 @@ def test_a_write_that_fails_leaves_nothing(
     sheet = tmp_path / "sheet.md"
     sheet.write_text(filled("o"))
 
-    def fail(*_: object) -> None:
+    def fail(*_: object, **__: object) -> None:
         raise stop
 
     with monkeypatch.context() as patch:
