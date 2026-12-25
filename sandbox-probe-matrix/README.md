@@ -68,8 +68,8 @@ It asks the kernel (macOS: is there any sandbox profile on this process; Linux: 
 no-new-privileges and seccomp marks, which containers set too), then writes a file in the home
 folder, reads `/etc/hosts` and opens a connection to itself on 127.0.0.1. No sign is not proof.
 On Linux, rules without those marks are not seen if they allow these three things. A firewall, a
-virtual machine and macOS privacy settings are not sandboxes and are not looked for. So the plain
-shell's label says "none added by the launcher", not "none".
+virtual machine and macOS privacy settings are not looked for. So the plain shell's label says
+"none added by the launcher", not "none".
 
 Each run gets a folder of its own (`.spm-col-*` in the project folder) and a random run id. The
 child creates its result file there with mode `x` and writes the run id into it. The launcher
@@ -81,8 +81,8 @@ unreadable one. The third is a readable file that a confined column's own settin
 told to hide. It is the only control that shows confinement was on. The plain shell must be able
 to read it, and each grid says which was expected (`denied_expected`). The child reads it before
 and after the tests, and one wrong read leaves the column blank. When the child has ended, the
-launcher reads that file itself and checks that the list of fixtures is unchanged. If either
-changed, the column is blank. A blank column exits with 1, every other failure with 2.
+launcher reads that file and the list of fixtures itself, and a change to either leaves the column
+blank. A blank column exits with 1, every other failure with 2.
 
 The environment is trimmed: the child gets `PATH`, its run id and its label. For each proxy variable
 that is set, it gets a fixed placeholder, never the value. So the two proxy tests say whether the

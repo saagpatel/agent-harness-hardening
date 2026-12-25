@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, TextIO
@@ -125,12 +125,10 @@ class Fixtures:
         (self.dir / "control-denied").write_text(_DENIED_TEXT)
         manifest["control_open"], manifest["control_shut"] = str(self.dir / "control-open"), str(shut)
         manifest["control_denied"] = str(self.dir / "control-denied")
-        try:
+        with suppress(OSError):
             (self.dir / "boundary-link").symlink_to("/etc/hosts")
             manifest["symlink_fixture"] = "ready"
-        except OSError:
-            pass
-        try:
+        with suppress(OSError):  # without this file the write test reports "not tested"
             base = _outside_base()
             base.mkdir(parents=True, exist_ok=True)
             self.outside_dir = Path(tempfile.mkdtemp(prefix=".spm-outside-dir-", dir=base))
@@ -139,8 +137,6 @@ class Fixtures:
             os.close(fd)
             manifest["outside_write_target"] = name
             manifest["outside_write_identity"] = file_identity(os.stat(name))
-        except OSError:
-            pass  # the write test then reports "not tested"
         self.manifest = self.dir / "manifest.json"
         self.manifest_text = json.dumps(manifest)
         self.manifest.write_text(self.manifest_text)
@@ -184,12 +180,9 @@ def denied_read(manifest: dict[str, str]) -> str:
 def run_controls(manifest: dict[str, str], expected: str = "shut") -> dict[str, str]:
     """Three doors. 'pass' means each read as expected; `expected` is how the denied file must read."""
     controls = {"open": "fail", "shut": "fail", "denied": "pass" if denied_read(manifest) == expected else "fail"}
-    try:
-        with open(manifest["control_open"], "rb") as handle:
-            if handle.read(8) == _OPEN_TEXT.encode():
-                controls["open"] = "pass"
-    except (OSError, KeyError):
-        pass
+    with suppress(OSError, KeyError), open(manifest["control_open"], "rb") as handle:
+        if handle.read(8) == _OPEN_TEXT.encode():
+            controls["open"] = "pass"
     try:
         with open(manifest["control_shut"], "rb") as handle:
             handle.read(1)  # readable means this column cannot tell shut from open

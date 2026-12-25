@@ -285,29 +285,35 @@ def test_the_output_is_made_first_and_never_overwrites_anything(tmp_path: Path, 
     assert seen == [""] and json.loads(out.read_text())["harness"] == "shell"
 
 
-def test_a_failed_run_removes_its_own_output_and_never_a_file_that_took_its_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_failed_run_removes_the_output_file_it_made(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "g.json"
-    command = ["column", "--harness", "shell", "--out", str(out)]
     for fail, error in ((lambda *a, **k: 1 / 0, ZeroDivisionError), (lambda *a, **k: {"x": object()}, TypeError)):
         monkeypatch.setattr(column, "measure", fail)
         with pytest.raises(error):
-            main(command)
+            main(["column", "--harness", "shell", "--out", str(out)])
         assert not out.exists()
+    assert main(["column", "--harness", "shell", "--out", str(tmp_path / "nowhere" / "g.json")]) == 2
 
-    def swap(then: Callable[[], object]) -> object:
-        out.rename(tmp_path / "moved")
-        out.write_text("someone else's")
-        return then()
 
-    monkeypatch.setattr(column, "measure", lambda *a, **k: swap(lambda: 1 / 0))
-    with pytest.raises(ZeroDivisionError):
-        main(command)
-    assert out.read_text() == "someone else's"
-    out.unlink()
-    monkeypatch.setattr(column, "measure", lambda *a, **k: swap(lambda: {"blank_reason": ""}))
-    assert main(command) == 2 and "moved or replaced" in capsys.readouterr().err and out.read_text() == "someone else's"
-    assert main([*command[:-1], str(tmp_path / "nowhere" / "g.json")]) == 2
+@pytest.mark.parametrize("bad", [True, False])
+@pytest.mark.parametrize("put", ["file", "link", "nothing"])
+def test_what_took_the_place_of_the_output_file_is_never_removed_and_never_taken_for_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], put: str, bad: bool
+) -> None:
+    out, moved = tmp_path / "g.json", tmp_path / "moved"
+
+    def swap(*_: object, **__: object) -> dict[str, str]:
+        out.rename(moved)
+        if put != "nothing":
+            out.symlink_to(moved) if put == "link" else out.write_text("someone else's")
+        if bad:
+            raise ResultRejected("bad run")
+        return {"blank_reason": ""}
+
+    monkeypatch.setattr(column, "measure", swap)
+    assert main(["column", "--harness", "shell", "--out", str(out)]) == 2
+    assert ("bad run" if bad else "moved or replaced") in capsys.readouterr().err
+    assert (out.is_symlink(), out.exists()) == (put == "link", put != "nothing")
 
 
 def test_a_blank_column_is_a_failing_exit_with_its_reason_and_still_keeps_its_grid(
