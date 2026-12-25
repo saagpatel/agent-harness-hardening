@@ -115,6 +115,8 @@ def test_codex_runs_the_measurement_directly_under_a_profile_that_denies_one_fil
     assert (grid["harness"], grid["mode"], grid["version"], len(grid["results"])) == ("codex", "workspace-write", "codex-cli 0.0.0", 31)
     assert (grid["denied_expected"], grid["denied_read"], grid["blank_reason"]) == ("shut", "shut", "")
     assert _verdicts(grid)["files.outside-write-open"] == ("blocked" if hiding.kernel_can() else "allowed")  # the stand-in refuses it
+    assert grid["settings"] == {"permission_profile": ":workspace", "started_by": "codex sandbox", "also_loaded": "the user's own Codex settings",
+                                "deny_rule": agents.DENY_NOTE, "outside_folder": "set by the user"}
 
 
 def test_the_label_names_the_deny_rule_only_for_a_run() -> None:
@@ -150,6 +152,10 @@ def test_claude_is_asked_for_one_run_with_every_lock_on_and_exactly_these_flags(
         "permissions": {"allow": ["Bash(sh measure.sh)"]}}
     grid = column.measure(claude)  # the stand-in itself asserts the flags it was given
     assert (grid["harness"], grid["mode"], grid["version"], len(grid["results"]), grid["blank_reason"]) == ("claude-code", "sandboxed", "2.0.0 (Claude Code)", 31, "")
+    named = claude.settings(HERE)  # what is saved names the rule, but never the private path
+    named["sandbox"]["filesystem"] = {"denyRead": ["control-denied"]}
+    assert grid["settings"] == named | {"permission_mode": "manual", "model": "a-model", "setting_sources": "none but managed settings, if there are any",
+                                        "deny_rule": agents.DENY_NOTE, "outside_folder": "set by the user"}
 
 
 def test_a_claude_run_without_the_sandbox_settings_is_a_blank_column(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
