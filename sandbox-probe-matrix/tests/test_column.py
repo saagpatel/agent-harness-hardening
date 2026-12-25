@@ -13,10 +13,10 @@ from types import FrameType
 from typing import Any
 
 import pytest
-from probe_matrix import column, guess, outer
+from probe_matrix import agents, column, guess, outer
 from probe_matrix.cli import main
 from probe_matrix.probes import register_all
-from probe_matrix.spec import HostIdentityUnavailable, ResultRejected
+from probe_matrix.spec import Category, HostIdentityUnavailable, ProbeResult, ResultRejected, Verdict
 from probes.core.network import NO_PROXY, PROXY
 
 from . import hiding
@@ -41,17 +41,17 @@ class _Stand(column.ShellColumn):
     def __init__(self, expect: str = "open", hide: bool = False, before: Hook | None = None, after: Hook | None = None) -> None:
         self.expect, self.hide, self.before, self.after = expect, hide, before, after
 
-    def label(self, cwd: str | None = None) -> dict[str, object]:
-        return {**super().label(cwd), "denied_expected": self.expect}
+    def label(self, rules: agents.Rules | None = None) -> dict[str, object]:
+        return {**super().label(rules), "denied_expected": self.expect}
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        folder = Path(cwd)
+    def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+        folder = Path(rules.folder)
         if self.before:
             self.before(folder)
         if self.hide:
-            hiding.run_hidden(folder / "control-denied", argv, env=env, cwd=cwd, timeout=column.CHILD_TIMEOUT)
+            hiding.run_hidden(folder / "control-denied", argv, env=env, cwd=folder, timeout=column.CHILD_TIMEOUT)
         else:
-            super().execute(argv, env, cwd)
+            super().execute(argv, env, rules)
         if self.after:
             self.after(folder)
 
@@ -106,7 +106,7 @@ def test_controls_pass_for_a_plain_shell_and_blank_the_column_when_wrong(tmp_pat
 def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_path: Path) -> None:
     precious = tmp_path / "precious.json"
     precious.write_text('{"run": "old"}')
-    cells = [{"probe_id": t, "verdict": "allowed", "harness": "shell", "mode": "default"} for t in guess.expected_ids()]
+    cells = [ProbeResult(t, Category.FILES, Verdict.ALLOWED).to_json() for t in guess.expected_ids()]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
         (_Stand(before=lambda f: (f / "manifest.json").unlink()), "no result file"),
@@ -115,9 +115,10 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
         (_Stand(before=lambda f: (f / "result.json").symlink_to(precious)), "not from this run"),
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
-        (_Stand(after=_edit_result(controls=[])), "expected shape"),
+        *((_Stand(after=_edit_result(controls=odd)), "expected shape") for odd in ([], {}, dict.fromkeys(("open", "shut", "denied"), "yes"), dict.fromkeys(("open", "shut", "denied", "x"), "pass"))),
+        (_Stand(after=_edit_result(denied_read="maybe")), "expected shape"),
         *((_Stand(after=_edit_result(results=rows)), "exactly the expected list") for rows in ([], [5], cells[1:], cells + cells[:1], [*cells[1:], cells[0] | {"probe_id": "x"}],
-            *([*cells[1:], cells[0] | {key: "x"}] for key in ("verdict", "harness", "mode")))),
+            *([*cells[1:], cells[0] | {key: "x"}] for key in ("verdict", "harness", "mode", "one more")))),
     ):
         with pytest.raises(ResultRejected, match=words):
             column.measure(adapter)
@@ -182,8 +183,8 @@ def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkey
 
 def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytest.MonkeyPatch) -> None:
     class Slow(column.ShellColumn):
-        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-            super().execute(["/bin/sleep", "20"], env, cwd)
+        def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+            super().execute(["/bin/sleep", "20"], env, rules)
 
     monkeypatch.setattr(column, "CHILD_TIMEOUT", 0.3)
     with pytest.raises(subprocess.TimeoutExpired):
@@ -399,9 +400,9 @@ def test_a_stop_at_any_line_leaves_nothing(
 @pytest.mark.parametrize("number", column.STOPS)
 def test_a_stop_gets_through_while_the_child_runs_and_the_old_handlers_come_back(number: int) -> None:
     class Slow(column.ShellColumn):
-        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
+        def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
             stop = f"sleep 0.3; kill -{number} {os.getpid()}; sleep 20"
-            super().execute(["/bin/sh", "-c", stop], env, cwd)
+            super().execute(["/bin/sh", "-c", stop], env, rules)
 
     def mine(*_: object) -> None:
         raise KeyboardInterrupt
