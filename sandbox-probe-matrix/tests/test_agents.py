@@ -164,17 +164,17 @@ def test_a_claude_run_without_the_sandbox_settings_is_thrown_out(tmp_path: Path,
     *((lines, "another kind") for lines in ([_call("server_tool_use", command="sh measure.sh")], [_call("mcp_tool_use", command="sh measure.sh"), CALL])),
     ([CALL | {"type": "user"}], "not the agent's own"),
     ([CALL, CALL | {"type": "user", "isReplay": True}], "not the agent's own"),
-    ([CALL | {"parent_tool_use_id": "another call"}], "not the agent's own"),
+    *(([CALL | {"parent_tool_use_id": parent}], "not the agent's own") for parent in ("another call", "", 0)),
     *(([CALL, row], "another kind") for row in (_result() | {"type": "assistant"}, _result("server_tool_result"))),
     *((lines, "one good result") for lines in (
         [CALL], [_result(), CALL], [CALL, _result(), _result()], [CALL, _result(), _result(tool_use_id="c2")], [CALL, _result(tool_use_id="c2")],
-        [CALL, _result(is_error=True)], [CALL, _result(is_error="yes")],
+        *([CALL, _result(is_error=odd)] for odd in (True, "yes", None, 0, "")),
         *([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "sh measure.sh"}, "id": name}]}},
            _result(tool_use_id=name)] for name in (None, "", 5)))),
     *(([{"type": "assistant", "message": {"content": [{"type": "tool_use", **odd}]}}], "other than Bash") for odd in (
         {"name": "Edit", "input": {"command": "sh measure.sh"}}, {"name": "Bash", "input": "sh measure.sh"})),
     *(([text], "not readable") for text in (
-        "{not json", "[1, 2]", '{"message": 5}', '{"message": {"content": {"a": 1}}}', '{"message": {"content": [7]}}', "[" * 200_000)),
+        "{not json", "[1, 2]", "{}", '{"type": 5}', '{"type": "x", "message": 5}', '{"type": "x", "message": {"content": {"a": 1}}}', '{"type": "x", "message": {"content": [7]}}', '{"type": "x", "message": {"content": [{"type": 7}]}}', "[" * 200_000)),
 ])
 def test_a_run_that_strays_or_a_transcript_that_cannot_be_read_is_thrown_out(tmp_path: Path, lines: Sequence[object], why: str) -> None:
     with pytest.raises(ResultRejected, match=why):
@@ -232,6 +232,14 @@ def test_a_version_call_may_print_any_bytes_but_must_end_well(tmp_path: Path, re
     assert agents._version(_program(tmp_path, "#!/bin/sh\nprintf 'codex-cli 1.0\\377'\n"), ".").shown == "unknown"
 
 
+def test_a_helper_that_holds_the_output_open_costs_neither_the_version_nor_the_run(tmp_path: Path) -> None:
+    stay = "subprocess.Popen(['/bin/sleep', '60'])"
+    program = Path(_claude(tmp_path, after=stay))
+    program.write_text(program.read_text().replace('print("2.0.0 (Claude Code)");', f'print("2.0.0 (Claude Code)"); {stay};'))
+    grid = column.measure(agents.ClaudeColumn(program=str(program)))
+    assert (grid["version"], grid["blank_reason"]) == ("2.0.0 (Claude Code)", "")
+
+
 # ---- the agent's process group, environment and script -------------------------
 
 def _gone(pid: int) -> bool:
@@ -262,28 +270,6 @@ def test_the_whole_process_group_ends_on_a_timeout_a_normal_exit_and_a_signal(
     finally:
         with suppress(OSError):  # no file, or no such process
             os.kill(int(pidfile.read_text()), signal.SIGKILL)
-
-
-def test_a_stop_while_the_agent_starts_ends_it_and_the_agent_itself_can_be_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    started: list[subprocess.Popen[bytes]] = []
-
-    class Hit(subprocess.Popen[bytes]):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            started.append(self)
-            os.kill(os.getpid(), signal.SIGTERM)  # the worst moment: it runs, and nobody knows its number yet
-
-    held = "import signal; print(len(signal.pthread_sigmask(signal.SIG_BLOCK, ())))"
-    assert agents._run_in_own_group([sys.executable, "-c", held], dict(os.environ), str(tmp_path), capture=True) == (0, b"0\n")
-    before = signal.signal(signal.SIGTERM, column._stop)
-    try:
-        monkeypatch.setattr(subprocess, "Popen", Hit)
-        with pytest.raises(SystemExit):
-            agents._run_in_own_group(["/bin/sleep", "30"], {}, str(tmp_path))
-    finally:
-        signal.signal(signal.SIGTERM, before)
-    assert started[0].returncode == -signal.SIGKILL
-    assert not signal.pthread_sigmask(signal.SIG_BLOCK, ())
 
 
 @pytest.mark.parametrize("make", [agents.CodexColumn, agents.ClaudeColumn])

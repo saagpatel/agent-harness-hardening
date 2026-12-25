@@ -21,11 +21,10 @@ import re
 import secrets
 import shlex
 import shutil
-import signal
-import subprocess
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from probe_matrix.process import run_in_own_group
 from probe_matrix.spec import ResultRejected
 from probes.core.network import PROXY, proxy_placeholders
 
@@ -61,40 +60,11 @@ def _version(program: str, cwd: str) -> Version:
     """The program's own name and number, or "unknown". Nothing else it prints is saved. It is asked with the environment
     and in the folder of the run, because a wrapper may choose another program by a variable or by a file near it."""
     try:
-        status, said = _run_in_own_group([program, "--version"], _agent_env(), cwd, capture=True, timeout=30)
+        status, said = run_in_own_group([program, "--version"], _agent_env(), cwd, 30, capture=True)
     except OSError as exc:
         raise ResultRejected(f"the program {Path(program).name} was not found or cannot be started") from exc
     line = said.decode("ascii", "replace").strip().partition("\n")[0].rstrip()
     return Version(line if status == 0 and _VERSION.fullmatch(line) else "unknown", (status, said))
-
-
-def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: str | None = None, capture: bool = False,
-                      timeout: float | None = None) -> tuple[int, bytes]:
-    """Run argv in a session of its own and end the whole process group on every exit: end, timeout or signal.
-    Gives the exit status and what it printed, as bytes: it may print anything. Its error output is never read.
-
-    A stop waits while the process starts. Otherwise one in that moment would leave an agent running on its own.
-    """
-    stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
-    try:
-        proc = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True,
-                                stdin=subprocess.DEVNULL if prompt is None else subprocess.PIPE,
-                                stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, stops))
-    except BaseException:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        raise
-    try:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        said = proc.communicate(None if prompt is None else prompt.encode(), timeout=timeout or AGENT_TIMEOUT)[0] or b""
-        return proc.returncode, said
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        proc.wait()
 
 
 def _finished(ended: tuple[int, bytes]) -> bytes:
@@ -146,7 +116,7 @@ class CodexColumn(_AgentColumn):
 
     def execute(self, argv: list[str], env: dict[str, str], rules: Rules) -> None:
         _write_script(argv, env, rules.folder)
-        _finished(_run_in_own_group(self.command(["/bin/sh", SCRIPT], rules), _agent_env(), rules.folder))
+        _finished(run_in_own_group(self.command(["/bin/sh", SCRIPT], rules), _agent_env(), rules.folder, AGENT_TIMEOUT))
 
 
 class ClaudeColumn(_AgentColumn):
@@ -183,7 +153,7 @@ class ClaudeColumn(_AgentColumn):
             raise ResultRejected("a proxy variable is set, and Claude Code cannot work through a placeholder: unset it for this run")
         _write_script(argv, env, rules.folder)
         prompt = f"Run this one command with the Bash tool, exactly once and exactly as written, then stop: sh {SCRIPT}"
-        check_one_sandboxed_run(_finished(_run_in_own_group(self.command(rules), _agent_env(), rules.folder, prompt, capture=True)))
+        check_one_sandboxed_run(_finished(run_in_own_group(self.command(rules), _agent_env(), rules.folder, AGENT_TIMEOUT, prompt.encode(), capture=True)))
 
 
 def _agent_env() -> dict[str, str]:
@@ -213,16 +183,16 @@ def check_one_sandboxed_run(stream: bytes) -> None:
             raise odd from None
         message = row.get("message", {}) if isinstance(row, dict) else None
         content = message.get("content", []) if isinstance(message, dict) else None
-        if not isinstance(content, (list, str)):
+        if not isinstance(content, (list, str)) or not isinstance(row.get("type"), str):
             raise odd
         ends.append(row.get("type") == "result")
         for block in content if isinstance(content, list) else []:
-            if not isinstance(block, dict):
+            kind = block.get("type") if isinstance(block, dict) else None
+            if not isinstance(kind, str):
                 raise odd
-            kind = str(block.get("type", ""))
             if "tool_use" not in kind and "tool_result" not in kind:
                 continue
-            if (kind, row.get("type")) not in [("tool_use", "assistant"), ("tool_result", "user")] or row.get("parent_tool_use_id"):
+            if (kind, row.get("type")) not in [("tool_use", "assistant"), ("tool_result", "user")] or row.get("parent_tool_use_id") is not None:
                 raise ResultRejected("the transcript has a tool call or result of another kind, or one that is not the agent's own")
             steps.append((kind, block))
     if ends.count(True) != 1 or not ends[-1] or row.get("subtype") != "success" or row.get("is_error") is not False:
@@ -239,7 +209,7 @@ def check_one_sandboxed_run(stream: bytes) -> None:
         raise ResultRejected("the agent asked for more than to run the script, such as to leave the sandbox or to run in the background")
     result, name = steps[-1][1], call.get("id")  # the result may leave `is_error` out
     if [kind for kind, _ in steps] != ["tool_use", "tool_result"] or not (isinstance(name, str) and name) \
-            or result.get("tool_use_id") != name or result.get("is_error") not in (None, False):
+            or result.get("tool_use_id") != name or result.get("is_error", False) is not False:
         raise ResultRejected("the transcript does not show one good result for that one tool call")
     if "background" in json.dumps(result).lower():  # the script itself prints nothing
         raise ResultRejected("the script went on in the background, so nothing shows how it ended")
