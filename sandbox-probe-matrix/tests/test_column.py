@@ -109,10 +109,11 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
     cells = [{"probe_id": t} for t in guess.expected_ids()]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
-        (_Stand(before=lambda f: (f / "manifest.json").unlink()), "no result file"),
-        (_Stand(before=plant('{"run": "an older run"}')), "not from this run"),
-        (_Stand(before=plant("not json")), "no result file"),
-        (_Stand(before=lambda f: (f / "result.json").symlink_to(precious)), "not from this run"),
+        *((_Stand(before=spoil), "exit status 2") for spoil in (  # the child ends with an error then
+            lambda f: (f / "manifest.json").unlink(), plant('{"run": "an older run"}'), lambda f: (f / "result.json").symlink_to(precious))),
+        (_Stand(after=lambda f: (f / "result.json").unlink()), "no result file"),
+        (_Stand(after=plant('{"run": "an older run"}')), "not from this run"),
+        (_Stand(after=plant("not json")), "no result file"),
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
         (_Stand(after=_edit_result(controls=[])), "expected shape"),
@@ -141,8 +142,8 @@ def test_plain_shell_column_twice_gives_equal_results_without_leaks(tmp_path: Pa
 def test_the_child_gets_a_path_a_run_id_its_label_and_a_placeholder_for_each_proxy_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SOME_API_KEY", "secret")
     envs: list[dict[str, str]] = []
-    real = subprocess.run
-    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: (envs.append(kw["env"]), real(argv, **kw))[1])
+    real = column.run_in_own_group
+    monkeypatch.setattr(column, "run_in_own_group", lambda argv, env, *rest: (envs.append(env), real(argv, env, *rest))[1])
     base, seen = {"PATH", "SPM_RUN", "SPM_LABEL"}, ("network.proxy-env", "network.no-proxy-env")
     for given, verdicts in (({}, ["skipped", "skipped"]), ({"https_proxy": "http://me:secret@proxy"}, ["allowed", "skipped"]),
                             ({"https_proxy": "", "NO_PROXY": "secret.example"}, ["skipped", "allowed"])):
@@ -170,6 +171,36 @@ def test_the_whole_command_inside_a_sandbox_that_allows_everything_is_a_blank_co
     assert grid["settings"] == {"confinement": "none added by the launcher"}
 
 
+def test_a_stop_gets_through_while_the_launcher_looks_for_a_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow() -> str:  # a home folder on a stalled disk
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(20)
+        return ""
+
+    for name in ("inherited_sandbox", "host_fingerprint", "_outside_base"):
+        with monkeypatch.context() as patch:
+            patch.setattr(outer if name == "inherited_sandbox" else column, name, slow)
+            began = time.monotonic()
+            with pytest.raises(SystemExit), column._held():
+                column.measure(_Stand(before=lambda f: pytest.fail("started")))
+            assert time.monotonic() - began < 15
+
+
+def test_the_usual_outside_folder_is_named_without_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "real")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("SPM_OUTSIDE_DIR")
+    assert column._outside_base() == (tmp_path / "real").resolve() / ".cache" / "sandbox-probe-matrix" / "outside"
+
+
+def test_an_outside_folder_whose_link_leads_in_a_circle_is_no_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / "loop" / "x"))
+    assert column.main(["column"]) in (0, 2)
+    capsys.readouterr()
+
+
 def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
     def none() -> str:
         raise HostIdentityUnavailable("no identity")
@@ -177,6 +208,15 @@ def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkey
     monkeypatch.setattr(column, "host_fingerprint", none)
     with pytest.raises(HostIdentityUnavailable):
         column.measure(_Stand(before=lambda f: pytest.fail("started")))
+
+
+def test_a_child_that_fails_after_a_whole_result_is_refused() -> None:
+    class Failing(column.ShellColumn):
+        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
+            super().execute(["/bin/sh", "-c", '"$@"; exit 3', "sh", *argv], env, cwd)
+
+    with pytest.raises(ResultRejected, match="exit status 3"):
+        column.measure(Failing())
 
 
 def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytest.MonkeyPatch) -> None:

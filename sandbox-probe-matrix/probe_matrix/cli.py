@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import cast
 
 from probe_matrix.files import new_files, refuse, say
+from probe_matrix.process import hear_children
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -36,6 +37,7 @@ def _report(argv: list[str]) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    hear_children()  # before anything is started: a failed child must never look like a good one
     # Forward report arguments verbatim, including future reporter options.
     if args and args[0] == "report":
         return _report(args[1:])

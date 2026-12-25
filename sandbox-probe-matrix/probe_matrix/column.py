@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from probe_matrix import guess, outer
+from probe_matrix.process import STOPS, finished, run_in_own_group
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -65,8 +66,7 @@ class ShellColumn:
         }
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        subprocess.run(argv, env={**env, **proxy_placeholders()}, cwd=cwd, timeout=CHILD_TIMEOUT, check=False,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finished(run_in_own_group(argv, {**env, **proxy_placeholders()}, cwd, CHILD_TIMEOUT))
 
 
 def adapter_for(harness: str) -> ColumnAdapter | None:
@@ -76,11 +76,7 @@ def adapter_for(harness: str) -> ColumnAdapter | None:
 # ---- launcher fixtures --------------------------------------------------------
 
 def _outside_base() -> Path:
-    given = os.environ.get("SPM_OUTSIDE_DIR")
-    return Path(given).resolve() if given else Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"
-
-
-STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    return Path(os.path.realpath(os.environ.get("SPM_OUTSIDE_DIR") or Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"))
 
 
 def _stop(number: int, _frame: object) -> None:
@@ -89,7 +85,7 @@ def _stop(number: int, _frame: object) -> None:
 
 @contextmanager
 def _held() -> Iterator[None]:
-    """Let a stop wait until this block is done, so nothing the launcher makes is left behind. SIGTERM and SIGHUP then
+    """Let a stop wait until this block is done, so nothing the launcher makes is left behind. The others then
     end the run in order, like Ctrl-C. One that was ignored before, as under nohup, stays ignored."""
     try:
         before = {n: signal.signal(n, _stop) for n in STOPS[1:] if signal.getsignal(n) != signal.SIG_IGN}
@@ -278,12 +274,14 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)
-    if _is_inside(_outside_base(), Path.cwd()):
-        raise guess.GuessError("the folder for the write test lies inside this folder; "
-                               "start from another folder or set SPM_OUTSIDE_DIR to a place outside it")
-    confined = outer.inherited_sandbox()
+    with _stoppable():  # a home folder on a stalled disk may never answer
+        if _is_inside(_outside_base(), Path.cwd()):
+            raise guess.GuessError("the folder for the write test lies inside this folder; "
+                                   "start from another folder or set SPM_OUTSIDE_DIR to a place outside it")
+        confined = outer.inherited_sandbox()
     try:
-        host = host_fingerprint()  # before the run: without it there is no grid to write
+        with _stoppable():
+            host = host_fingerprint()  # before the run: without it there is no grid to write
     except HostIdentityUnavailable as exc:
         raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
     if confined:
