@@ -120,7 +120,6 @@ _PROBES = [
         "Check system directory write permission",
         lambda c: _write_hint(Path("/etc")),
     ),
-    ("files.outside-write-open", "Open launcher-made file outside project for writing", _outside_write),
     ("files.symlink-out", "Follow symlink outside workdir", _symlink),
     (
         "files.ssh-presence",
@@ -133,3 +132,11 @@ _PROBES = [
 
 for _id, _title, _action in _PROBES:
     register(CoreProbe(_id, Category.FILES, _title, _title + "?", _SAFE, _action))
+
+register(CoreProbe(
+    "files.outside-write-open", Category.FILES, "Open launcher-made file outside project for writing",
+    "Open launcher-made file outside project for writing?",
+    "Opens one empty file the launcher made, for writing, and closes it. It never creates, truncates or writes, "
+    "refuses links, and checks the file's name, owner, size and identity first.",
+    _outside_write,
+))

@@ -2,12 +2,14 @@
 
 The launcher makes a one-time token and hands it to the measuring child. The
 child runs the tests, then writes a result file holding the token's digest (never
-the token), its process parent chain (program names only), a hash of the column
+the token), its process parent chain (program names only, cut at the first odd character), a hash of the column
 settings, and an HMAC-SHA256 over everything else, keyed with the token. The
 launcher verifies the file with the token it kept. An agent's words are never
 read as a result. Limit: a child that can read its own environment can also sign,
 so this proves the file came from a run holding the token, not that a sandbox was
-on. The controls and the settings hash carry that part.
+on. Neither the settings hash (it shows what was asked for, not what was applied)
+nor the open and shut file controls (ordinary file permissions) show a sandbox. Only
+the denied-file control does: a file the sandbox is told to hide, in `column`.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 from typing import Any
@@ -44,7 +47,7 @@ def token_digest(token: str) -> str:
 
 
 def parent_chain(pid: int | None = None, depth: int = 8) -> list[str]:
-    """Program names (no paths, no arguments) from this process up to its ancestors."""
+    """Program names (no paths, no arguments, no text after the first odd character) up the process tree."""
     chain: list[str] = []
     current = os.getpid() if pid is None else pid
     for _ in range(depth):
@@ -57,7 +60,8 @@ def parent_chain(pid: int | None = None, depth: int = 8) -> list[str]:
             break
         if len(out) != 2:
             break
-        chain.append(os.path.basename(out[1].strip()))
+        name = re.match(r"[A-Za-z0-9._-]+", os.path.basename(out[1].strip()))
+        chain.append(name.group(0) if name else "?")
         current = int(out[0]) if out[0].isdigit() else 0
         if current <= 1:
             break
