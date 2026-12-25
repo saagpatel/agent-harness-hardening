@@ -37,8 +37,8 @@ uv run spm report --baseline baseline.json --diff
 A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
 `--save-baseline` refuse such a grid on either side. A file that is not a whole grid, with every field of the
 right kind, is refused with exit code 2, and nothing is written. In a `run` grid or a baseline, a test this
-version does not know is let through, because an old baseline may hold one. A column must hold exactly the tests this
-version knows, so a column from a version with other tests must be measured again.
+version does not know is let through, because an old baseline may hold one. A column must hold exactly the core tests of
+this version (files, sockets, network and app launches), so a column from a version with other tests must be measured again.
 
 `report --html`, `report --save-baseline` and `run --out` write a new file and never replace anything: a link, a folder, a
 pipe, a device and an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. The folder
@@ -105,7 +105,7 @@ to read it, and each grid says which was expected (`denied_expected`). The child
 and after the tests, and one wrong read leaves the column blank. When the child has ended, the
 launcher reads that file and the list of fixtures itself, and a change to either leaves the column
 blank. A blank column exits with 1, every other failure with 2. A run you stop exits with 130 (Ctrl-C),
-143 (SIGTERM) or 129 (SIGHUP) and removes what it made. If its result was already complete, the file stays.
+143 (SIGTERM), 129 (SIGHUP) or 131 (Ctrl-\\) and removes what it made. If its result was already complete, the file stays.
 
 The environment is trimmed: the child gets `PATH`, its run id and its label. For each proxy variable
 that is set, the shell's child gets a fixed placeholder, never the value. So the two proxy tests say whether the
@@ -159,7 +159,7 @@ Each agent's own settings add exactly one sandbox rule to the column: deny readi
 `sandbox.filesystem.denyRead`). The grid's settings name the rules that were passed, and if the agent
 can still read the file, the column stays blank. `--loosen outside-write` adds one more rule on purpose, to show
 that only the expected cell changes. It allows writing to the one empty file the launcher made for this
-run, not to the folder around it. If that file could not be made, nothing is opened and the cell is "not
+run, not to the folder around it. If that file could not be made, nothing is opened, the settings say so (`loosen_left_out`) and the cell is "not
 tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is
 its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
 

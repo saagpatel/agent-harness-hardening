@@ -1,6 +1,6 @@
-"""The one strict way to read JSON and to check a grid. Every command that reads or writes a grid uses it.
+"""The one strict way to read JSON and to check a grid. `column` checks what it writes with it, `report` what it reads.
 
-There are two formats. A column (`spm column`) has controls, a version and settings, and holds exactly the expected tests.
+There are two formats. A column (`spm column`) has controls, a version and settings, and holds exactly the core tests.
 The compact one (`spm run`, and each entry of a baseline) has none of these and may hold a single test. A file with any
 field that only a column has is checked as a column, so a column can never pass as the simpler one.
 """
@@ -86,6 +86,17 @@ def controls_are_whole(controls: Any, denied_read: Any) -> bool:
         and denied_read in ("open", "shut", "error")
 
 
+def _head_is_whole(grid: dict[str, Any]) -> bool:
+    """What both formats share: the schema, the time, the machine, and a reason for a blank one that can be read."""
+    host, reason = grid["host_fingerprint"], grid.get("blank_reason", "")
+    try:
+        timestamp(grid["generated_at"])
+    except ValueError:
+        return False
+    return grid["schema"] == SCHEMA and isinstance(host, str) and re.fullmatch("[0-9a-f]{12}", host) is not None \
+        and isinstance(reason, str) and reason.isprintable() and reason == reason.strip()
+
+
 def _texts(value: Any) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -104,11 +115,10 @@ def check_grid(grid: Any) -> dict[str, Any]:
     if not isinstance(grid, dict) or set(grid) - {"guess_sha256"} != set(_SHAPES) or any(type(grid[key]) is not kind for key, kind in _SHAPES.items()):
         raise shape
     try:
-        timestamp(grid["generated_at"])
         printable = all(text.isprintable() for text in _texts(grid))  # it may be shown in a terminal
-    except (ValueError, RecursionError):
+    except RecursionError:
         raise shape from None
-    if not printable or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]) \
+    if not printable or not _head_is_whole(grid) \
             or not isinstance(sha := grid.get("guess_sha256", "0" * 64), str) or not re.fullmatch("[0-9a-f]{64}", sha) or grid["denied_expected"] not in ("open", "shut"):
         raise shape
     if grid["mode"] not in COLUMN_MODES.get(grid["harness"], ()):
@@ -136,15 +146,8 @@ def check_any(grid: Any) -> dict[str, Any]:
     known here, because an old baseline may."""
     if not isinstance(grid, dict) or set(grid) - {"blank_reason"} != _COMPACT:
         return check_grid(grid)
-    shape = ResultRejected("a grid does not have the shape this program writes")
-    try:
-        timestamp(grid["generated_at"])
-    except ValueError:
-        raise shape from None
-    reason, texts = grid.get("blank_reason", ""), [grid[key] for key in ("schema", "harness", "mode", "host_fingerprint")]
-    if any(not isinstance(text, str) or not text.isprintable() or text != text.strip() for text in [reason, *texts]) or not isinstance(grid["results"], list) \
-            or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]):
-        raise shape
+    if not _head_is_whole(grid) or not isinstance(grid["results"], list) or not isinstance(grid["harness"], str) or not isinstance(grid["mode"], str):
+        raise ResultRejected("a grid does not have the shape this program writes")
     if grid["harness"] not in available_harnesses() or grid["mode"] not in modes_for(grid["harness"]):
         raise ResultRejected("a grid is from a harness or a mode this program does not know")
     if any(not row_is_whole(row, grid["harness"], grid["mode"]) for row in grid["results"]):
@@ -155,6 +158,6 @@ def check_any(grid: Any) -> dict[str, Any]:
     if any((probe := get_probe(row["probe_id"])) and probe.category.value != row["category"] for row in grid["results"]):
         raise ResultRejected("a grid has a cell of the wrong category")
     ids = {row["probe_id"] for row in grid["results"]}
-    if len(ids) != len(grid["results"]) or bool(ids) == bool(reason):
+    if len(ids) != len(grid["results"]) or bool(ids) == bool(grid.get("blank_reason")):
         raise ResultRejected("a grid has no cells, cells although it was left blank, or two for one test")
     return grid

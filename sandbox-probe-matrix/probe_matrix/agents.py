@@ -104,8 +104,8 @@ class CodexColumn(_AgentColumn):
         settings: dict[str, Any] = {"permission_profile": ":workspace", "started_by": "codex sandbox", "also_loaded": "the user's own Codex settings"}
         if rules:
             settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
-            if rules.opened:
-                settings["loosened"] = LOOSENED
+            if self.loosen:
+                settings["loosened" if rules.opened else "loosen_left_out"] = LOOSENED if rules.opened else True
         mode = "workspace-write" + ("-" + LOOSENED if self.loosen else "")
         return {"harness": "codex", "mode": mode, "settings": settings, "denied_expected": "shut"}
 
@@ -143,9 +143,12 @@ class ClaudeColumn(_AgentColumn):
         return {"sandbox": sandbox, "permissions": {"allow": [f"Bash(sh {SCRIPT})"]}}
 
     def label(self, rules: Rules | None = None) -> dict[str, Any]:
-        settings = {**self.settings(rules, names=True), "permission_mode": "manual", "setting_sources": "none but managed settings, if there are any"}
+        settings = {**self.settings(rules, names=True), "permission_mode": "manual", "model": self.model,
+                    "setting_sources": "none but managed settings, if there are any"}
         if rules:
             settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
+            if self.loosen and not rules.opened:
+                settings["loosen_left_out"] = True
         mode = "sandboxed" + ("-" + LOOSENED if self.loosen else "")
         return {"harness": "claude-code", "mode": mode, "settings": settings, "denied_expected": "shut"}
 
