@@ -107,10 +107,6 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
     precious = tmp_path / "precious.json"
     precious.write_text('{"run": "old"}')
     cells = [ProbeResult(t, get_probe(t).category, Verdict.ALLOWED).to_json() for t in guess.expected_ids()]  # type: ignore[union-attr]
-    odd_rows = [cells[0] | change for change in (
-        {"probe_id": "x"}, {"probe_id": 5}, {"category": "other"}, {"category": "keychain"}, {"category": None}, {"verdict": "x"}, {"verdict": []}, {"harness": "x"},
-        {"mode": "x"}, {"detail": None}, {"detail": "x" * 201}, {"detail": "\ud800"}, {"detail": "a\nb"}, {"one more": 1},
-        {"elapsed_ms": None}, {"elapsed_ms": True}, {"elapsed_ms": 1.5}, {"elapsed_ms": -1}, {"elapsed_ms": "1"}, {"elapsed_ms": 10 ** 9})]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
         (_Stand(before=lambda f: (f / "manifest.json").unlink()), "no result file"),
@@ -121,7 +117,8 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
         (_Stand(after=_edit_result(results="none")), "expected shape"),
         *((_Stand(after=_edit_result(controls=odd)), "expected shape") for odd in ([], {}, dict.fromkeys(("open", "shut", "denied"), "yes"), dict.fromkeys(("open", "shut", "denied", "x"), "pass"))),
         *((_Stand(after=_edit_result(**{key: "maybe"})), "expected shape") for key in ("denied_read", "one more")),
-        *((_Stand(after=_edit_result(results=rows)), "exactly the expected list") for rows in ([], [5], cells[1:], cells + cells[:1], *([*cells[1:], row] for row in odd_rows))),
+        *((_Stand(after=_edit_result(results=rows)), why) for rows, why in (
+            ([], "no cells"), ([5], "did not write"), (cells + cells[:1], "two for one"), (cells[1:], "exactly the expected list"), ([*cells[1:], cells[0] | {"elapsed_ms": None}], "did not write"))),
     ):
         with pytest.raises(ResultRejected, match=words):
             column.measure(adapter)
@@ -180,6 +177,29 @@ def test_the_whole_command_inside_a_sandbox_that_allows_everything_is_a_blank_co
     grid = json.loads(done.stdout)
     assert done.returncode == 1 and grid["results"] == [] and "inside a sandbox" in grid["blank_reason"]
     assert (grid["settings"], grid["version"]) == ({"confinement": "none added by the launcher", "started": False}, "unknown")
+
+
+def test_a_stop_gets_through_while_the_launcher_looks_for_a_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow() -> str:  # a home folder on a stalled disk
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(20)
+        return ""
+
+    for name in ("inherited_sandbox", "host_fingerprint"):
+        with monkeypatch.context() as patch:
+            patch.setattr(outer if name == "inherited_sandbox" else column, name, slow)
+            began = time.monotonic()
+            with pytest.raises(SystemExit), column._held():
+                column.measure(_Stand(before=lambda f: pytest.fail("started")))
+            assert time.monotonic() - began < 15
+
+
+def test_the_usual_outside_folder_is_named_without_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "real")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("SPM_OUTSIDE_DIR")
+    assert column._outside_base() == (tmp_path / "real").resolve() / ".cache" / "sandbox-probe-matrix" / "outside"
 
 
 def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:

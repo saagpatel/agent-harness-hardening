@@ -16,7 +16,6 @@ reads that file and the list of fixtures itself. If anything is off, the column 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import os
 import platform
@@ -33,11 +32,12 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from probe_matrix import agents, guess, outer
+from probe_matrix.grids import check_grid, controls_are_whole, load_json
 from probe_matrix.process import STOPS, run_in_own_group
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
-    SCHEMA, HostIdentityUnavailable, ProbeContext, ProbeResult, ResultRejected, Verdict, all_probes, get_probe, host_fingerprint,
+    SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, all_probes, host_fingerprint,
 )
 from probes.core.files import file_identity
 from probes.core.network import proxy_placeholders
@@ -250,8 +250,8 @@ def blank_reason(controls: dict[str, str], expected: str = "shut") -> str:
 
 def child_main(manifest_path: Path, out: Path) -> int:
     run = os.environ.pop(RUN_ENV, "")
-    manifest = json.loads(manifest_path.read_text())
-    label = json.loads(os.environ.pop("SPM_LABEL", "{}"))
+    manifest = load_json(manifest_path.read_bytes())
+    label = load_json(os.environ.pop("SPM_LABEL", "{}"))
     assert_safe_environment(args=[])
     expected = label.get("denied_expected", "shut")
     controls = run_controls(manifest, expected)
@@ -274,28 +274,14 @@ def child_main(manifest_path: Path, out: Path) -> int:
 
 def _read_result(path: Path, run: str) -> dict[str, Any]:
     try:
-        doc = json.loads(path.read_text())
-    except (OSError, ValueError, RecursionError) as exc:
+        doc = load_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
         raise ResultRejected("no result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
-    shapes = {"run": str, "controls": dict, "denied_read": str, "results": list}
-    if set(doc) != set(shapes) or any(not isinstance(doc[key], kind) for key, kind in shapes.items()) or doc["denied_read"] not in ("open", "shut", "error") \
-            or set(doc["controls"]) != {"open", "shut", "denied"} or any(c not in ("pass", "fail") for c in doc["controls"].values()):
+    if set(doc) != {"run", "controls", "denied_read", "results"} or type(doc["results"]) is not list or not controls_are_whole(doc["controls"], doc["denied_read"]):
         raise ResultRejected("the result file does not have the expected shape")
     return doc
-
-
-def _test_of(row: Any, harness: str, mode: str) -> str:
-    """The id of the test a row is about, or '' if any field is not as this program writes it for this column."""
-    texts = {field.name for field in dataclasses.fields(ProbeResult)} - {"elapsed_ms"}
-    if not isinstance(row, dict) or set(row) != texts | {"elapsed_ms"} or any(not isinstance(row[key], str) for key in texts):
-        return ""
-    probe = get_probe(row["probe_id"])
-    as_written = probe is not None and [row["category"], row["harness"], row["mode"]] == [probe.category.value, harness, mode] \
-        and row["verdict"] in [v.value for v in Verdict] and len(row["detail"]) <= 200 and row["detail"].isprintable() \
-        and type(row["elapsed_ms"]) is int and 0 <= row["elapsed_ms"] < 10 ** 9
-    return row["probe_id"] if as_written else ""
 
 
 def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, Any]:
@@ -309,9 +295,10 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     if _is_inside(_outside_base(), Path.cwd()):
         raise guess.GuessError("the folder for the write test lies inside this folder; "
                                "start from another folder or set SPM_OUTSIDE_DIR to a place outside it")
-    confined = outer.inherited_sandbox()
+    with _stoppable():  # a home folder on a stalled disk may never answer
+        confined = outer.inherited_sandbox()
     try:
-        with _stoppable():  # a home folder on a stalled disk may never answer
+        with _stoppable():
             host = host_fingerprint()  # before the run: without it there is no grid to write
     except HostIdentityUnavailable as exc:
         raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
@@ -325,6 +312,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
             with _stoppable():
                 version = adapter.version(rules.folder)
             label = {**adapter.label(rules), "version": version.shown}
+            label["settings"]["outside_folder"] = "set by the user" if os.environ.get("SPM_OUTSIDE_DIR") else "the usual one"
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
                     "--manifest", str(fixtures.manifest), "--out", str(out)]
@@ -339,13 +327,14 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     controls = body["controls"]  # the child read the denied file before and after the tests: one wrong read is enough to fail
     controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
-    if not reason and sorted(_test_of(row, label["harness"], label["mode"]) for row in body["results"]) != guess.expected_ids():
+    grid = _grid(label, host, guess_sha, body, reason)
+    if not reason and sorted(row["probe_id"] for row in grid["results"]) != guess.expected_ids():
         raise ResultRejected("the results are not exactly the expected list of tests")
-    return _grid(label, host, guess_sha, body, reason)
+    return grid
 
 
 def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[str, Any], reason: str) -> dict[str, Any]:
-    return {
+    return check_grid({
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "harness": label["harness"], "mode": label["mode"], "version": label["version"],
@@ -353,7 +342,7 @@ def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[st
         "controls": body["controls"], "denied_expected": label.get("denied_expected", "shut"), "denied_read": body["denied_read"],
         "blank_reason": reason, "results": [] if reason else body["results"],
         **({"guess_sha256": guess_sha} if guess_sha else {}),
-    }
+    })
 
 
 # ---- command line -------------------------------------------------------------
