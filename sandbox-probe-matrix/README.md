@@ -37,8 +37,8 @@ uv run spm report --baseline baseline.json --diff
 A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
 `--save-baseline` refuse such a grid on either side. A file that is not a whole grid, with every field of the
 right kind, is refused with exit code 2, and nothing is written. In a `run` grid or a baseline, a test this
-version does not know is let through, because an old baseline may hold one. A column must hold exactly the tests this
-version knows, so a column from a version with other tests must be measured again.
+version does not know is let through, because an old baseline may hold one. A column must hold exactly the core tests of
+this version (files, sockets, network and app launches), so a column from a version with other tests must be measured again.
 
 `report --html`, `report --save-baseline` and `run --out` write a new file and never replace anything: a link, a folder, a
 pipe, a device and an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. The folder

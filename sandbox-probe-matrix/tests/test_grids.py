@@ -114,7 +114,9 @@ ODD: dict[str, Any] = {
     "a wrong category": lambda: compact(whole()) | {"results": [whole()["results"][0] | {"category": "keychain"}]}, "one field more": lambda: compact(whole()) | {"x": 1},
     "a key twice in a whole list": lambda: json.dumps([compact(whole())]).replace('"mode": "default",', '"mode": "default", "mode": "default",', 1),
     "an unknown harness": lambda: compact(whole("ghost", "default")), "a mode of another harness": lambda: compact(whole("shell", "workspace-write")),
-    "one grid twice": lambda: [compact(whole())] * 2, "another schema": lambda: compact(whole()) | {"schema": "spm/v0"}, "far too large": " " * (SIZE_LIMIT + 1),
+    "one grid twice": lambda: [compact(whole())] * 2, "another schema": lambda: compact(whole()) | {"schema": "spm/v0"}, "far too large": lambda: json.dumps(compact(whole())) + " " * SIZE_LIMIT,
+    "a reason of spaces": lambda: whole() | {"results": [], "blank_reason": "  "}, "a reason with spaces around it": lambda: compact(whole(), 0) | {"blank_reason": " x"},
+    "a compact one with a failed control": lambda: compact(whole()) | {"controls": PASSED | {"denied": "fail"}},
     "an odd reason": lambda: compact(whole(), 0) | {"blank_reason": "\x1b[2J"}, "an odd host": lambda: compact(whole()) | {"host_fingerprint": "a" * 13},
 }
 
