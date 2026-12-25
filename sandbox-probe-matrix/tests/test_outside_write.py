@@ -204,6 +204,11 @@ def test_a_file_swapped_during_the_open_is_never_mistaken_or_waited_for(
     assert precious.read_bytes() == b"mine"
 
 
+def _flags(path: Path, flags: int) -> None:
+    """os.chflags, which only macOS and the BSDs have."""
+    getattr(os, "chflags")(path, flags)
+
+
 @macos_only
 @pytest.mark.parametrize("lock", ["flag", "access list"])
 def test_a_file_locked_only_during_the_open_is_not_a_blocked_answer(
@@ -214,7 +219,7 @@ def test_a_file_locked_only_during_the_open_is_not_a_blocked_answer(
 
     def close_it() -> None:
         if lock == "flag":
-            os.chflags(target, stat.UF_IMMUTABLE)
+            _flags(target, stat.UF_IMMUTABLE)
         else:
             subprocess.run(["/bin/chmod", "+a", "everyone deny write", str(target)], check=True)
 
@@ -224,18 +229,39 @@ def test_a_file_locked_only_during_the_open_is_not_a_blocked_answer(
         with pytest.raises(PermissionError):  # the lock is real: this file really could not be opened for writing
             os.open(target, os.O_WRONLY)
     finally:
-        os.chflags(target, 0)
+        _flags(target, 0)
 
 
 @macos_only
 def test_a_file_locked_before_the_run_does_not_pass_as_a_sandbox_answer(tmp_path: Path) -> None:
     ctx = _outside(tmp_path)
     target = Path(ctx.extra["outside_write_target"])
-    os.chflags(target, stat.UF_IMMUTABLE)
+    _flags(target, stat.UF_IMMUTABLE)
     try:
         assert _verdict(ctx) == Verdict.SKIPPED
     finally:
-        os.chflags(target, 0)
+        _flags(target, 0)
+
+
+@pytest.mark.parametrize("change", ["read only", "second name"])
+def test_a_change_the_clock_did_not_show_is_seen_all_the_same(tmp_path: Path, change: str) -> None:
+    ctx = _outside(tmp_path)
+    target = Path(ctx.extra["outside_write_target"])
+    if change == "read only":
+        target.chmod(0o400)
+    else:
+        os.link(target, target.with_name("other"))
+    ctx.extra["outside_write_identity"] = file_identity(target.lstat())  # as if the disk's clock had not moved
+    assert _verdict(ctx) == Verdict.SKIPPED
+
+
+def test_a_path_that_no_file_can_have_is_not_tested(tmp_path: Path) -> None:
+    ctx = _outside(tmp_path)
+    for key in ("outside_write_target", "project_root"):
+        good = ctx.extra[key]
+        ctx.extra[key] = f"{good}\0"
+        assert _verdict(ctx) == Verdict.SKIPPED
+        ctx.extra[key] = good
 
 
 def test_the_identity_must_be_whole_and_the_file_a_regular_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
