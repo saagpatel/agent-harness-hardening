@@ -9,18 +9,19 @@ from probe_matrix import agents, attest, column, guess, page
 from probe_matrix.cli import main
 from probe_matrix.probes import register_all
 
-# Stand-ins for the real programs. Both run what they are given, without any sandbox.
+# Stand-ins for the real programs. Both run what they are given, without any sandbox. Like the real ones,
+# they hand it almost no variables, so whatever the run needs must travel in its script.
 FAKE_CODEX = """#!{python}
 import subprocess, sys
 if sys.argv[1:] == ["--version"]: print("codex-cli 0.0.0"); raise SystemExit
-raise SystemExit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)
+raise SystemExit(subprocess.run(sys.argv[sys.argv.index("--") + 1:], env={{"PATH": "/usr/bin:/bin"}}).returncode)
 """
 FAKE_CLAUDE = """#!{python}
 import json, subprocess, sys
 if sys.argv[1:] == ["--version"]: print("0.0.0 (Claude Code)"); raise SystemExit
 assert "exactly once" in sys.stdin.read()
 for call in {calls}:
-    subprocess.run(["sh", "measure.sh"])
+    subprocess.run(["sh", "measure.sh"], env={{"PATH": "/usr/bin:/bin"}})
     print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "name": "Bash", "input": call}}]}}}}))
 """
 ONCE = [{"command": "sh measure.sh"}]
@@ -89,9 +90,15 @@ def test_the_page_lists_wrong_guesses_and_leaves_failed_columns_blank() -> None:
     guesses = {t: ["o", "o", "?"] for t in guess.sheet_ids()}
     html = page.render([_grid("shell"), _grid("claude-code", files_hosts_read="blocked", files_ssh_mode="skipped"), _grid("codex", "a control failed")], guesses)
     assert "60 of 61 guesses were right." in html
-    assert html.count("<li>") == 1 and "You said open, it was blocked." in html
+    assert html.count("<li>") == 1 and "You said open, it was blocked in: Claude Code (sandbox on)." in html
     assert "left blank: a control failed" in html and "<small>not run</small>" not in html
     assert "<small>not run</small>" in page.render([_grid("shell")], guesses)
+
+
+def test_one_blanket_guess_is_named_as_one_guess() -> None:
+    html = page.render([_grid("codex", files_hosts_read="blocked")], {t: ["o", "o", "o"] for t in guess.sheet_ids()})
+    assert "One guess for every door: open. It was right for 30 of the 31 that gave an answer." in html
+    assert "you said" not in html and "guesses were right" not in html
 
 
 def test_changed_lists_only_cells_that_differ(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

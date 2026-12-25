@@ -55,6 +55,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--enable-keychain", action="store_true",
                      help="opt in to the Keychain Reach wing (metadata counts only; never values)")
     commands.add_parser("report", help="delegate to optional reporter")
+    for name, text in (("guess", "blank guess sheet and its hash record"), ("column", "measure one column from inside an agent"),
+                       ("changed", "cells that differ between two runs"), ("page", "the chart beside the guesses")):
+        commands.add_parser(name, help=text)
     parsed = parser.parse_args(args)
     from probe_matrix.probes import register_all
 

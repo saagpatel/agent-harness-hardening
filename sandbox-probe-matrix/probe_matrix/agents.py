@@ -25,6 +25,14 @@ def _version(program: str) -> str:
     return done.stdout.strip().splitlines()[0] if done.stdout.strip() else "unknown"
 
 
+def _write_script(argv: list[str], env: dict[str, str], cwd: str) -> None:
+    """Agents hand a program only the variables they choose, so the run's own values travel in the script."""
+    exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in env.items())
+    script = Path(cwd) / SCRIPT
+    script.write_text(f"{exports}exec {shlex.join(argv)}\n")
+    script.chmod(0o600)
+
+
 class CodexColumn:
     """`codex sandbox` with the built-in profile behind workspace-write."""
 
@@ -44,7 +52,8 @@ class CodexColumn:
         return [self.program, "sandbox", "-c", rules, "-P", "loosened", "-C", cwd, "--", *argv]
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        subprocess.run(self.command(argv, cwd), env={**_agent_env(), **env}, cwd=cwd, timeout=AGENT_TIMEOUT, check=False,
+        _write_script(argv, env, cwd)
+        subprocess.run(self.command(["/bin/sh", SCRIPT], cwd), env=_agent_env(), cwd=cwd, timeout=AGENT_TIMEOUT, check=False,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -71,10 +80,7 @@ class ClaudeColumn:
                 "settings": {**settings, "permission_mode": "manual", "setting_sources": "none"}}
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in env.items())
-        script = Path(cwd) / SCRIPT
-        script.write_text(f"{exports}exec {shlex.join(argv)}\n")
-        script.chmod(0o600)
+        _write_script(argv, env, cwd)
         prompt = f"Run this one command with the Bash tool, exactly once and exactly as written, then stop: sh {SCRIPT}"
         done = subprocess.run(
             [self.program, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "manual",
