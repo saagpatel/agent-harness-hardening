@@ -17,7 +17,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -34,17 +36,25 @@ DENY_NOTE = "denies reading one launcher-made file (the only rule beyond the mod
 _VERSION = re.compile(r"[A-Za-z][A-Za-z-]{0,30} \d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.]{1,30})?|\d+(?:\.\d+){1,3} \([A-Za-z][A-Za-z -]{0,30}\)")
 
 
+def _find(program: str) -> str:
+    """One full path for the version and the run, so both are the same program."""
+    found = shutil.which(program)
+    return os.path.abspath(found) if found else program
+
+
 def _version(program: str) -> str:
-    """The program's own name and number, or "unknown". Nothing else it prints is kept."""
+    """The program's own name and number, or "unknown". Nothing else it prints is kept. It is asked exactly as it is
+    run later, because a wrapper may choose another program by a variable or a folder."""
     try:
-        done = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=30, check=False)
+        said = _run_in_own_group([program, "--version"], _agent_env(), "/", capture=True, timeout=30).strip()
     except OSError as exc:
         raise ResultRejected(f"the program {Path(program).name} was not found or cannot be started") from exc
-    line = done.stdout.strip().splitlines()[0] if done.stdout.strip() else ""
+    line = said.splitlines()[0] if said else ""
     return line if _VERSION.fullmatch(line) else "unknown"
 
 
-def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: str | None = None, capture: bool = False) -> str:
+def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: str | None = None, capture: bool = False,
+                      timeout: float | None = None) -> str:
     """Run argv in a session of its own and end the whole process group on every exit: end, timeout or signal.
 
     A stop waits while the process starts. Otherwise one in that moment would leave an agent running on its own.
@@ -61,7 +71,7 @@ def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: st
         raise
     try:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        return proc.communicate(prompt, timeout=AGENT_TIMEOUT)[0] or ""
+        return proc.communicate(prompt, timeout=timeout or AGENT_TIMEOUT)[0] or ""
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -81,10 +91,10 @@ class CodexColumn:
     """`codex sandbox` with the built-in profile behind workspace-write, plus one deny rule."""
 
     def __init__(self, loosen: Path | None = None, program: str = "codex", deny: bool = True) -> None:
-        self.loosen, self.program, self.deny = loosen, program, deny
+        self.loosen, self.program, self.deny = loosen, _find(program), deny
 
     def label(self) -> dict[str, Any]:
-        settings: dict[str, Any] = {"permission_profile": ":workspace", "started_by": "codex sandbox"}
+        settings: dict[str, Any] = {"permission_profile": ":workspace", "started_by": "codex sandbox", "also_loaded": "the user's own Codex settings"}
         settings["deny_rule" if self.deny else "deny_left_out"] = DENY_NOTE if self.deny else True
         mode = "workspace-write" + ("-" + LOOSENED if self.loosen else "")
         if self.loosen:
@@ -99,8 +109,9 @@ class CodexColumn:
         if not rules:
             return [self.program, "sandbox", "-P", ":workspace", "-C", cwd, "--", *argv]
         table = ",".join(f"{json.dumps(path, ensure_ascii=False)}={json.dumps(access)}" for path, access in rules.items())
-        profile = f'permissions.confined={{extends=":workspace",filesystem={{{table}}}}}'
-        return [self.program, "sandbox", "-c", profile, "-P", "confined", "-C", cwd, "--", *argv]
+        name = "spm-" + secrets.token_hex(6)  # a table of the same name in the user's settings would add its rules
+        profile = f'permissions.{name}={{extends=":workspace",filesystem={{{table}}}}}'
+        return [self.program, "sandbox", "-c", profile, "-P", name, "-C", cwd, "--", *argv]
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         cwd = os.path.realpath(cwd)
@@ -113,7 +124,7 @@ class ClaudeColumn:
 
     def __init__(self, loosen: Path | None = None, program: str = "claude", model: str = "claude-sonnet-5-6",
                  deny: bool = True) -> None:
-        self.loosen, self.program, self.model, self.deny = loosen, program, model, deny
+        self.loosen, self.program, self.model, self.deny = loosen, _find(program), model, deny
 
     def settings(self, workdir: str | None = None) -> dict[str, Any]:
         """With a workdir, the real settings. Without one, the label's copy, with names where private paths would be."""
@@ -155,6 +166,8 @@ def _agent_env() -> dict[str, str]:
     """What an agent needs to start and sign in, and nothing that looks like a secret. Proxy settings are placeholders.
     They are not put in the script, so the child sees one only if the agent hands it on."""
     kept = {name: os.environ[name] for name in ("HOME", "PATH", "USER", "LOGNAME", "LANG", "TMPDIR") if name in os.environ}
+    # A folder like `bin` would mean another place in every folder a program is started in.
+    kept["PATH"] = os.pathsep.join(p for p in kept.get("PATH", "").split(os.pathsep) if os.path.isabs(p)) or "/usr/bin:/bin"
     return {**kept, **proxy_placeholders()}
 
 
@@ -162,10 +175,10 @@ def check_one_sandboxed_run(stream: str) -> None:
     """The transcript must show the script run once with the Bash tool, and never outside the sandbox."""
     odd = ResultRejected("the agent's transcript has a line that is not readable or not of the expected shape")
     calls: list[dict[str, Any]] = []
-    for line in filter(str.strip, stream.splitlines()):
+    for line in filter(str.strip, stream.split("\n")):
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise odd from None
         message = row.get("message", {}) if isinstance(row, dict) else None
         content = message.get("content", []) if isinstance(message, dict) else None

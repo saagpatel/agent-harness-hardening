@@ -89,6 +89,7 @@ def test_codex_runs_the_measurement_directly_under_a_profile_that_denies_one_fil
     command = codex.command(["x", "y"], "/here")
     assert command[:2] == [codex.program, "sandbox"] and command[-3:] == ["--", "x", "y"]
     assert 'filesystem={"/here/control-denied"="deny"}' in " ".join(command) and 'extends=":workspace"' in " ".join(command)
+    assert command != codex.command(["x", "y"], "/here")  # the profile's name is new each time
     assert '"/h\U0001f600/control-denied"="deny"' in " ".join(codex.command(["x"], "/h\U0001f600"))
     grid = column.measure(codex)
     assert (grid["harness"], grid["mode"], grid["version"], len(grid["results"])) == ("codex", "workspace-write", "codex-cli 0.0.0", 31)
@@ -165,10 +166,15 @@ def test_a_claude_run_without_the_sandbox_settings_is_thrown_out(tmp_path: Path,
     (['{"message": 5}'], "not readable"),
     (['{"message": {"content": {"a": 1}}}'], "not readable"),
     (['{"message": {"content": [7]}}'], "not readable"),
+    (["[" * 200_000], "not readable"),
 ])
 def test_a_run_that_strays_or_a_transcript_that_cannot_be_read_is_thrown_out(tmp_path: Path, lines: Sequence[object], why: str) -> None:
     with pytest.raises(ResultRejected, match=why):
         column.measure(agents.ClaudeColumn(program=_claude(tmp_path, lines)))
+
+
+def test_a_line_separator_inside_a_text_is_no_new_line() -> None:
+    agents.check_one_sandboxed_run(json.dumps(ONCE[0]) + '\n{"type": "x", "text": "a\u2028b"}\n')
 
 
 def test_a_refusal_of_the_transcript_is_exit_code_two_in_plain_words(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -248,6 +254,35 @@ def test_a_stop_while_the_agent_starts_ends_it_and_the_agent_itself_can_be_stopp
         signal.signal(signal.SIGTERM, before)
     assert started[0].returncode == -signal.SIGKILL
     assert not signal.pthread_sigmask(signal.SIG_BLOCK, ())
+
+
+@pytest.mark.parametrize("make", [agents.CodexColumn, agents.ClaudeColumn])
+def test_the_version_is_asked_of_the_program_that_is_measured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any) -> None:
+    """Wrappers pick their program by a variable or a folder. The label must not name one that is not measured."""
+    (tmp_path / "project" / "bin").mkdir()
+    seen = tmp_path / "seen"
+    for folder, number in ((tmp_path / "project" / "bin", "9.9.9"), (tmp_path, "1.0.0")):
+        (folder / "agent").write_text(f'#!/bin/sh\nenv >> "{seen}"\n[ -n "$OTHER_BIN" ] && echo "codex-cli 8.8.8" || echo "codex-cli {number}"\n')
+        (folder / "agent").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setenv("OTHER_BIN", "x")
+    monkeypatch.setenv("GITHUB_TOKEN", "a-secret")
+    monkeypatch.setenv("https_proxy", "http://a-secret")
+    made = make(program="agent")
+    monkeypatch.setenv("PATH", f"bin:{tmp_path}:/usr/bin:/bin")
+    assert made.label()["version"] == "codex-cli 1.0.0" and made.program == str(tmp_path / "agent")
+    assert "a-secret" not in seen.read_text() and "PATH=bin" not in seen.read_text()
+    with_bin = make(program="agent")
+    assert os.path.isabs(with_bin.program) and with_bin.label()["version"] == "codex-cli 9.9.9"
+
+
+def test_a_stop_gets_through_while_the_version_is_asked_and_leaves_no_process(tmp_path: Path) -> None:
+    pidfile = tmp_path / "pid"
+    slow = _program(tmp_path, f'#!/bin/sh\nsleep 60 &\necho $! > "{pidfile}"\nkill -TERM {os.getpid()}\nwait\n')
+    began = time.monotonic()
+    with pytest.raises(SystemExit), column._held():
+        column.measure(agents.CodexColumn(program=slow))
+    assert time.monotonic() - began < 10 and _gone(int(pidfile.read_text()))
 
 
 @BOTH

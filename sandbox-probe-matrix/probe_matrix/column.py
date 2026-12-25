@@ -279,7 +279,8 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
 def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, Any]:
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
-    label = adapter.label()
+    with _stoppable():  # an agent is asked for its version here
+        label = adapter.label()
     if label["mode"] not in modes_for(label["harness"]):
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")

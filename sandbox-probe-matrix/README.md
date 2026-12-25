@@ -116,7 +116,12 @@ profile. Claude Code has no such command, so it is asked to run one fixed script
 mode with the sandbox on and no way to leave it. A run is thrown out unless the transcript
 shows exactly one tool call, with the Bash tool, running that script. A transcript line that
 cannot be read is a refusal too. Each agent starts in a session of its own, and its whole process
-group is ended on every exit.
+group is ended on every exit. A process that leaves this group is not. After a SIGKILL of the launcher the
+agent itself goes on: end it by hand.
+
+The version in the label comes from the same program, found once, asked with the same environment.
+Codex loads your own `config.toml` here too, so the profile of a run gets a random name that no table there
+can add to. Managed requirements do not apply to it.
 
 All rules above hold for agent columns too: the look for an outer sandbox, both reads of the hidden
 file and the exact list of tests. An agent's environment is trimmed to `HOME`, `PATH`, `USER`,
