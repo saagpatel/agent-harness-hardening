@@ -7,10 +7,11 @@ import importlib
 import json
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import cast
 
-from probe_matrix.files import check_free, say, write_new
+from probe_matrix.files import new_files, refuse, say
 from probe_matrix.process import hear_children
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
@@ -85,41 +86,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         probes = [probe]
     try:
         assert_safe_environment(args=args)
-        if parsed.out is not None:
-            check_free(parsed.out)
-        extra = {"keychain_enabled": "1"} if getattr(parsed, "enable_keychain", False) else None
-        results = run_cell(parsed.harness, mode, probes, parsed.dry_run or parsed.run_dry_run, extra=extra)
-        grid = {
-            "schema": SCHEMA,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "harness": parsed.harness,
-            "mode": mode,
-            "host_fingerprint": host_fingerprint(),
-            "results": [result.to_json() for result in results],
-        }
-        payload = json.dumps(grid, indent=2) + "\n"
-        if parsed.out is not None:
-            write_new(parsed.out, payload)
-        # Keep stdout machine-readable when it carries JSON.
-        rows = [f"{r.probe_id}\t{r.category.value}\t{r.verdict.value}\t{r.detail}\n" for r in results]
-        table = "".join(["PROBE\tCATEGORY\tVERDICT\tDETAIL\n", *rows])
-        say(table if parsed.out is not None else payload)
+        with new_files((parsed.out, 0o666)) as write:  # before the run, so a place that cannot be used costs no measurement
+            extra = {"keychain_enabled": "1"} if getattr(parsed, "enable_keychain", False) else None
+            results = run_cell(parsed.harness, mode, probes, parsed.dry_run or parsed.run_dry_run, extra=extra)
+            grid = {
+                "schema": SCHEMA,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "harness": parsed.harness,
+                "mode": mode,
+                "host_fingerprint": host_fingerprint(),
+                "results": [result.to_json() for result in results],
+            }
+            payload = json.dumps(grid, indent=2) + "\n"
+            # Keep stdout machine-readable when it carries JSON.
+            rows = [f"{r.probe_id}\t{r.category.value}\t{r.verdict.value}\t{r.detail}\n" for r in results]
+            table = "".join(["PROBE\tCATEGORY\tVERDICT\tDETAIL\n", *rows])
+            say(table if parsed.out is not None else payload, sys.stdout)
+            write(payload)
         if parsed.out is None:
-            sys.stderr.write(table)
+            with suppress(OSError):  # an extra beside the JSON, which is out already
+                say(table, sys.stderr)
     except HostIdentityUnavailable as exc:
-        print(f"run failed: {exc}", file=sys.stderr)
-        return 2
+        return refuse(f"run failed: {exc}")
     except UnsafeEnvironment as exc:
-        print(f"safety preflight: {exc}", file=sys.stderr)
-        return 2
+        return refuse(f"safety preflight: {exc}")
     except FileExistsError:
-        print("run failed: the output file already exists; not overwriting it", file=sys.stderr)
-        return 2
+        return refuse("run failed: the output file already exists; not overwriting it")
     except OSError:
-        print(
-            "run failed: local fixture or output unavailable; details suppressed", file=sys.stderr
-        )
-        return 2
+        return refuse("run failed: local fixture or output unavailable; details suppressed; do not use a new output file")
     return 0
 
 

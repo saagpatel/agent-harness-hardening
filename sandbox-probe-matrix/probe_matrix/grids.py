@@ -142,7 +142,7 @@ def check_any(grid: Any) -> dict[str, Any]:
     except ValueError:
         raise shape from None
     reason, texts = grid.get("blank_reason", ""), [grid[key] for key in ("schema", "harness", "mode", "host_fingerprint")]
-    if any(not isinstance(text, str) or not text.isprintable() for text in [reason, *texts]) or not isinstance(grid["results"], list) \
+    if any(not isinstance(text, str) or not text.isprintable() or text != text.strip() for text in [reason, *texts]) or not isinstance(grid["results"], list) \
             or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]):
         raise shape
     if grid["harness"] not in available_harnesses() or grid["mode"] not in modes_for(grid["harness"]):
