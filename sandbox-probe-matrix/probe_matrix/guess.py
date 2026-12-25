@@ -14,12 +14,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 FORMAT = "spm-guess/v1"
 COLUMNS = ("Plain shell", "Claude Code (sandbox on)", "Codex (workspace-write)")
@@ -124,12 +125,17 @@ def parse(text: str) -> dict[str, list[str]]:
     for line in text.splitlines():
         if line.startswith("## "):
             heading = line[3:].strip()
+            if heading in quick:
+                raise GuessError(f"the heading {heading} stands there twice")
             quick[heading] = {}
             order[heading] = []
             continue
-        match = re.match(r"^- (Shell|Claude Code|Codex):(.*)$", line)
+        match = re.match(rf"^\s*[-*+]?\s*({'|'.join(_QUICK)})\s*:(.*)$", line, re.IGNORECASE)
         if match and heading:
-            quick[heading][match.group(1)] = re.sub(r"[\s,]", "", match.group(2)).lower()
+            name = next(q for q in _QUICK if q.lower() == match.group(1).lower())
+            if name in quick[heading]:
+                raise GuessError(f"there are two quick lines for {heading} / {name}")
+            quick[heading][name] = re.sub(r"[\s,]", "", match.group(2)).lower()
             continue
         found = re.search(r"<sub>([^<]+)</sub>", line)
         if line.startswith("|") and found:
@@ -169,9 +175,27 @@ def validate(text: str) -> dict[str, list[str]]:
     return answers
 
 
+def _real(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except RuntimeError as exc:  # Python 3.12, for links that lead in a circle
+        raise GuessError("the links to this place lead in a circle") from exc
+
+
+def _write_new(path: Path, text: str) -> None:
+    """The whole file or none, and never over one that is there."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=".spm-guess-", delete=False) as part:
+        try:
+            part.write(text)
+            part.close()
+            os.link(part.name, path)
+        finally:
+            os.unlink(part.name)
+
+
 def record_path(sheet: Path) -> Path:
     """Next to the real file, so a link never moves the record into a repository."""
-    real = sheet.resolve()
+    real = _real(sheet)
     return real.with_name(real.name + ".hash.json")
 
 
@@ -180,7 +204,7 @@ def sha256_file(sheet: Path) -> str:
 
 
 def inside_git(path: Path) -> bool:
-    return any((parent / ".git").exists() for parent in path.resolve().parents)
+    return any((parent / ".git").exists() for parent in _real(path).parents)
 
 
 def record(sheet: Path) -> dict[str, object]:
@@ -195,12 +219,11 @@ def record(sheet: Path) -> dict[str, object]:
     doc: dict[str, object] = {
         "format": FORMAT,
         "sha256": hashlib.sha256(data).hexdigest(),
-        "recorded_at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds"),
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "rows": len(answers),
     }
     try:
-        with record_path(sheet).open("x", encoding="utf-8") as handle:
-            handle.write(json.dumps(doc, indent=2) + "\n")
+        _write_new(record_path(sheet), json.dumps(doc, indent=2) + "\n")
     except FileExistsError as exc:
         raise GuessError("this sheet already has a recorded guess, and a guess is recorded only once; make a new sheet to start over") from exc
     return doc
@@ -211,11 +234,18 @@ def require_recorded_guess(sheet: Path | None) -> str:
     if sheet is None:
         raise GuessError("no guess sheet given")
     try:
-        doc = json.loads(record_path(sheet).read_text(encoding="utf-8"))
         current = sha256_file(sheet)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        raise GuessError("the sheet is not there or cannot be read") from exc
+    try:
+        doc = json.loads(record_path(sheet).read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
         raise GuessError("no recorded guess hash: run `spm guess check` on the filled sheet") from exc
-    if not isinstance(doc, dict) or doc.get("format") != FORMAT or doc.get("sha256") != current:
+    except (OSError, ValueError) as exc:
+        raise GuessError("the record beside the sheet cannot be read") from exc
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        raise GuessError("the file beside the sheet is not a record of a guess")
+    if doc.get("sha256") != current:
         raise GuessError("the sheet changed after its hash was recorded")
     return current
 
@@ -232,8 +262,7 @@ def main(args: Sequence[str]) -> int:
             if inside_git(parsed.out):
                 raise GuessError("keep the sheet outside any git repository")
             try:
-                with parsed.out.open("x", encoding="utf-8") as sheet:
-                    sheet.write(render_blank())
+                _write_new(parsed.out, render_blank())
             except FileExistsError as exc:
                 raise GuessError("sheet already exists; not overwriting") from exc
             print(f"wrote blank sheet with {len(sheet_ids())} rows")

@@ -166,3 +166,51 @@ def test_a_sheet_that_cannot_be_read_is_a_plain_failure(tmp_path: Path, capsys: 
         sheet.chmod(0o600)
     err = capsys.readouterr().err
     assert "could not be read or written" in err and "Traceback" not in err and not guess.record_path(sheet).exists()
+
+
+def test_nothing_is_said_twice_and_a_loose_quick_line_counts() -> None:
+    first = guess.GROUPS[0][0]
+    row = "x" * len(guess.GROUPS[0][1])
+    for again, why in ((f"- Shell: {row.replace('x', 'o')}", "two quick lines"), (f"## {first}", "stands there twice")):
+        with pytest.raises(guess.GuessError, match=why):
+            guess.validate(filled("x").replace(f"- Shell: {row}", f"- Shell: {row}\n{again}", 1))
+    for loose in ("- shell:", "* Shell:", "  - Shell:", "- Shell :", "-Shell:"):
+        assert guess.validate(filled("x").replace("- Shell:", loose)) == guess.validate(filled("x"))
+
+
+@pytest.mark.parametrize("stop", [OSError(28, "No space left on device"), KeyboardInterrupt()])
+def test_a_write_that_fails_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: BaseException
+) -> None:
+    sheet = tmp_path / "sheet.md"
+    sheet.write_text(filled("o"))
+
+    def fail(*_: object) -> None:
+        raise stop
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guess.os, "link", fail)
+        for args in (["check", str(sheet)], ["init", "--out", str(tmp_path / "new.md")]):
+            if isinstance(stop, OSError):
+                assert main(["guess", *args]) == 1
+            else:
+                with pytest.raises(KeyboardInterrupt):
+                    main(["guess", *args])
+            assert [p.name for p in tmp_path.iterdir()] == ["sheet.md"]
+    assert main(["guess", "check", str(sheet)]) == 0
+
+
+def test_verify_says_what_is_wrong(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sheet = tmp_path / "sheet.md"
+    sheet.write_text(filled("o"))
+    assert main(["guess", "check", str(sheet)]) == 0
+    record = guess.record_path(sheet)
+    loop = tmp_path / "loop.md"
+    loop.symlink_to(loop)
+    for place, content, why in ((record, "{", "cannot be read"), (record, "{}", "not a record"), (sheet, None, "not there")):
+        place.unlink() if content is None else place.write_text(content)
+        assert main(["guess", "verify", str(sheet)]) == 1
+        assert why in capsys.readouterr().err
+    for action in ("check", "verify"):
+        assert main(["guess", action, str(loop)]) == 1
+    assert str(tmp_path) not in capsys.readouterr().err
