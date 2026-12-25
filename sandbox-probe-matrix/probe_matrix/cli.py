@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
-from probe_matrix.files import NotOurs, may_replace, replace_file
+from probe_matrix.files import check_free, write_new
+from probe_matrix.process import hear_children
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -34,17 +35,9 @@ def _report(argv: list[str]) -> int:
     return cast(Callable[[list[str]], int], entry)(argv)
 
 
-def _is_run_grid(data: bytes) -> bool:
-    """A grid of `spm run`. One of `spm column` has controls and is never replaced."""
-    try:
-        grid = json.loads(data)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(grid, dict) and grid.get("schema") == SCHEMA and "controls" not in grid
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    hear_children()  # before anything is started: a failed child must never look like a good one
     # Forward report arguments verbatim, including future reporter options.
     if args and args[0] == "report":
         return _report(args[1:])
@@ -64,7 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--harness", choices=available_harnesses(), default="shell")
     run.add_argument("--mode", help="default: shell/default, claude-code/default, codex/read-only")
     run.add_argument("--probe", help="run a single registered probe ID")
-    run.add_argument("--out", type=Path, help="write grid JSON here; otherwise JSON goes to stdout")
+    run.add_argument("--out", type=Path, help="write grid JSON to this new file, never over an existing one; otherwise JSON goes to stdout")
     run.add_argument("--dry-run", action="store_true", dest="run_dry_run")
     run.add_argument("--enable-keychain", action="store_true",
                      help="opt in to the Keychain Reach wing (metadata counts only; never values)")
@@ -96,7 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         assert_safe_environment(args=args)
         if parsed.out is not None:
-            may_replace(parsed.out, _is_run_grid)
+            check_free(parsed.out)
         extra = {"keychain_enabled": "1"} if getattr(parsed, "enable_keychain", False) else None
         results = run_cell(parsed.harness, mode, probes, parsed.dry_run or parsed.run_dry_run, extra=extra)
         grid = {
@@ -109,14 +102,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         payload = json.dumps(grid, indent=2) + "\n"
         if parsed.out is not None:
-            replace_file(parsed.out, payload)
+            write_new(parsed.out, payload)
         else:
             sys.stdout.write(payload)
-    except (HostIdentityUnavailable, NotOurs) as exc:
+    except HostIdentityUnavailable as exc:
         print(f"run failed: {exc}", file=sys.stderr)
         return 2
     except UnsafeEnvironment as exc:
         print(f"safety preflight: {exc}", file=sys.stderr)
+        return 2
+    except FileExistsError:
+        print("run failed: the output file already exists; not overwriting it", file=sys.stderr)
         return 2
     except OSError:
         print(

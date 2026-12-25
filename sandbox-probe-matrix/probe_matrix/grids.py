@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from probe_matrix.runner import COLUMN_MODES
+from probe_matrix.runner import COLUMN_MODES, available_harnesses, modes_for
 from probe_matrix.spec import SCHEMA, Category, ProbeResult, ResultRejected, Verdict, get_probe
 
 SIZE_LIMIT = 16 * 1024 * 1024  # a grid has some ten thousand bytes
@@ -132,7 +132,8 @@ def check_grid(grid: Any) -> dict[str, Any]:
 
 
 def check_any(grid: Any) -> dict[str, Any]:
-    """Give back a grid of either format if it is whole, or raise ResultRejected."""
+    """Give back a grid of either format if it is whole, or raise ResultRejected. The compact one may hold a test that is not
+    known here, because an old baseline may."""
     if not isinstance(grid, dict) or set(grid) - {"blank_reason"} != _COMPACT:
         return check_grid(grid)
     shape = ResultRejected("a grid does not have the shape this program writes")
@@ -144,6 +145,8 @@ def check_any(grid: Any) -> dict[str, Any]:
     if any(not isinstance(text, str) or not text.isprintable() for text in [reason, *texts]) or not isinstance(grid["results"], list) \
             or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]):
         raise shape
+    if grid["harness"] not in available_harnesses() or grid["mode"] not in modes_for(grid["harness"]):
+        raise ResultRejected("a grid is from a harness or a mode this program does not know")
     if any(not row_is_whole(row, grid["harness"], grid["mode"]) for row in grid["results"]):
         raise ResultRejected("a grid has a cell this program did not write")
     from probe_matrix.probes import register_all

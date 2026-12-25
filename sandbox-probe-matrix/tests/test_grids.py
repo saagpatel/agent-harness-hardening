@@ -47,7 +47,7 @@ def test_a_whole_grid_is_accepted_and_every_report_can_show_it(tmp_path: Path, c
         assert check_grid(grid) is grid and check_any(grid) is grid
         path = tmp_path / f"{number}.json"
         path.write_text(json.dumps(grid))
-        assert main(["report", "--grid", str(path), "--html", str(tmp_path / "r.html")]) == 0 and str(grid["harness"]) in capsys.readouterr().out
+        assert main(["report", "--grid", str(path), "--html", str(tmp_path / f"{number}.html")]) == 0 and str(grid["harness"]) in capsys.readouterr().out
 
 
 ROWS = [{"probe_id": "x"}, {"probe_id": 5}, {"category": "other"}, {"category": "keychain"}, {"category": None}, {"verdict": "x"}, {"verdict": []}, {"harness": "codex"},
@@ -113,6 +113,7 @@ ODD: dict[str, Any] = {
     "no cells": lambda: compact(whole(), 0), "a cell twice": lambda: compact(whole()) | {"results": whole()["results"][:1] * 2}, "blank with a cell": lambda: compact(whole()) | {"blank_reason": "x"},
     "a wrong category": lambda: compact(whole()) | {"results": [whole()["results"][0] | {"category": "keychain"}]}, "one field more": lambda: compact(whole()) | {"x": 1},
     "a key twice in a whole list": lambda: json.dumps([compact(whole())]).replace('"mode": "default",', '"mode": "default", "mode": "default",', 1),
+    "an unknown harness": lambda: compact(whole("ghost", "default")), "a mode of another harness": lambda: compact(whole("shell", "workspace-write")),
     "one grid twice": lambda: [compact(whole())] * 2, "another schema": lambda: compact(whole()) | {"schema": "spm/v0"}, "far too large": " " * (SIZE_LIMIT + 1),
     "an odd reason": lambda: compact(whole(), 0) | {"blank_reason": "\x1b[2J"}, "an odd host": lambda: compact(whole()) | {"host_fingerprint": "a" * 13},
 }
