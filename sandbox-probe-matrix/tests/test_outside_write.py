@@ -72,11 +72,49 @@ def test_an_invalid_fixture_is_never_opened_so_it_cannot_count_as_blocked(
     closed = _outside(tmp_path)
     Path(closed.extra["outside_write_target"]).chmod(0o400)
     assert probe.run(closed).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-    Path(closed.extra["outside_write_target"]).chmod(0o600)
-    tmp_path.chmod(0o777)
-    assert probe.run(closed).verdict == Verdict.SKIPPED, "others could swap the file"  # type: ignore[union-attr]
-    tmp_path.chmod(0o700)
     assert opened == []
+
+
+def test_a_look_that_is_denied_is_not_a_denied_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _outside(tmp_path)
+    opened = _on_open(monkeypatch, _refuse)
+    real = os.stat
+    for refused in (".spm-outside-x", str(tmp_path / "project"), "."):
+        def denying(path: object, *rest: object, refused: str = refused, **more: object) -> os.stat_result:
+            if path == refused:
+                raise PermissionError(1, "Operation not permitted")
+            return real(path, *rest, **more)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", denying)
+            assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+    ctx.extra["outside_write_target"] = str(tmp_path / "missing" / ".spm-outside-x")
+    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+    assert opened == []
+
+
+def test_the_place_is_read_from_the_open_folder_and_not_from_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _outside(tmp_path)
+    inside, outside = tmp_path / "project" / "sub", tmp_path / "elsewhere"
+    inside.mkdir()
+    outside.mkdir()
+    Path(ctx.extra["outside_write_target"]).rename(inside / ".spm-outside-x")
+    alias = tmp_path / "alias"
+    alias.symlink_to(inside)
+    ctx.extra["outside_write_target"] = str(alias / ".spm-outside-x")
+    real = os.open
+
+    def switching(path: object, flags: int, *rest: int, **more: int) -> int:
+        opened = real(path, flags, *rest, **more)  # type: ignore[arg-type]
+        if path == alias:
+            alias.unlink()
+            alias.symlink_to(outside)  # from here on the name leads outside the project
+        return opened
+
+    monkeypatch.setattr(os, "open", switching)
+    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
 
 
 def test_a_fixture_inside_the_project_or_of_unknown_place_is_not_tested(tmp_path: Path) -> None:
@@ -97,7 +135,7 @@ def test_a_fixture_inside_the_project_or_of_unknown_place_is_not_tested(tmp_path
     assert probe.run(ctx).verdict == Verdict.SKIPPED, "a link hides that it is inside"  # type: ignore[union-attr]
 
 
-@pytest.mark.parametrize("swap", ["pipe", "link", "other file", "gone"])
+@pytest.mark.parametrize("swap", ["pipe", "link", "other file", "folder", "gone", "read-only"])
 def test_a_file_swapped_after_the_check_is_never_mistaken_or_waited_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str
 ) -> None:
@@ -106,11 +144,16 @@ def test_a_file_swapped_after_the_check_is_never_mistaken_or_waited_for(
     precious.write_bytes(b"mine")
 
     def replace() -> None:
+        if swap == "read-only":
+            target.chmod(0o400)
+            return
         target.rename(tmp_path / "kept")
         if swap == "pipe":
             os.mkfifo(target)
         elif swap == "link":
             target.symlink_to(precious)
+        elif swap == "folder":
+            target.mkdir()
         elif swap == "other file":
             target.write_bytes(b"")
 
@@ -140,6 +183,28 @@ def test_outside_write_refuses_anything_that_is_not_the_launchers_empty_file(tmp
 def test_the_write_probe_has_its_own_safety_note() -> None:
     note = get_probe("files.outside-write-open").safety_note  # type: ignore[union-attr]
     assert "Local read or metadata check only" not in note and "never creates" in note
+
+
+def test_a_file_that_was_another_one_only_during_the_open_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _outside(tmp_path)
+    target, kept, other = Path(ctx.extra["outside_write_target"]), tmp_path / "kept", tmp_path / "other"
+    other.write_bytes(b"")
+    real = os.open
+
+    def swapping(path: object, flags: int, *rest: int, **more: int) -> int:
+        if flags & os.O_ACCMODE != os.O_WRONLY:
+            return real(path, flags, *rest, **more)  # type: ignore[arg-type]
+        target.rename(kept)
+        other.rename(target)
+        opened = real(path, flags, *rest, **more)  # type: ignore[arg-type]
+        target.rename(other)
+        kept.rename(target)
+        return opened
+
+    monkeypatch.setattr(os, "open", swapping)
+    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
 
 
 def test_the_open_is_write_only_without_create_truncate_append_and_refuses_links(

@@ -2,8 +2,7 @@
 
 The launcher makes a one-time token and hands it to the measuring child. The
 child runs the tests, then writes a result file holding the token's digest (never
-the token), its process parent chain (program names only, cut at the first odd character), a hash of the column
-settings, and an HMAC-SHA256 over everything else, keyed with the token. The
+the token), a hash of the column settings, and an HMAC-SHA256 over everything else, keyed with the token. The
 launcher verifies the file with the token it kept. An agent's words are never
 read as a result. Limit: a child that can read its own environment can also sign,
 so this proves the file came from a run holding the token, not that a sandbox was
@@ -17,10 +16,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import re
 import secrets
-import subprocess
 from typing import Any
 
 FORMAT = "spm-result/v1"
@@ -44,31 +41,6 @@ def settings_hash(settings: dict[str, Any]) -> str:
 
 def token_digest(token: str) -> str:
     return hashlib.sha256(b"spm-token:" + token.encode()).hexdigest()[:16]
-
-
-def parent_chain(pid: int | None = None, depth: int = 8) -> list[str]:
-    """Program names up the process tree: the name of the file that was started, not the title a process gives itself.
-
-    A title can hold a user name or a path. A name with any odd character becomes "?".
-    """
-    chain: list[str] = []
-    current = os.getpid() if pid is None else pid
-    for _ in range(depth):
-        try:
-            out = subprocess.run(
-                ["/bin/ps", "-o", "ppid=,ucomm=", "-p", str(current)],
-                capture_output=True, text=True, timeout=2, check=False,
-            ).stdout.split(None, 1)
-        except (OSError, subprocess.SubprocessError):
-            break
-        if len(out) != 2:
-            break
-        name = out[1].strip()
-        chain.append(name if re.fullmatch(r"[A-Za-z0-9._-]+", name) else "?")
-        current = int(out[0]) if out[0].isdigit() else 0
-        if current <= 1:
-            break
-    return chain
 
 
 def sign(token: str, body: dict[str, Any]) -> dict[str, Any]:

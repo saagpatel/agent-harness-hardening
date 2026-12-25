@@ -26,21 +26,6 @@ def test_tokenless_tampered_and_foreign_results_are_refused() -> None:
     assert token not in json.dumps(doc)
 
 
-def test_parent_chain_keeps_only_the_program_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    import subprocess
-
-    asked: list[list[str]] = []
-    answers = {"service": "service", "/usr/bin/service: /Users/example": "?", "sshd-session: someuser@ttys001": "?"}
-    for shown, kept in answers.items():
-        def run(command: list[str], shown: str = shown, **_: object) -> subprocess.CompletedProcess[str]:
-            asked.append(command)
-            return subprocess.CompletedProcess([], 0, stdout=f"1 {shown}\n")
-
-        monkeypatch.setattr(subprocess, "run", run)
-        assert attest.parent_chain(5) == [kept]
-    assert all("ppid=,ucomm=" in command for command in asked)
-
-
 def test_odd_signatures_are_refused_and_a_signed_document_is_not_signed_again() -> None:
     token = attest.new_token()
     doc = attest.sign(token, {"results": []})
