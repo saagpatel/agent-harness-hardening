@@ -2,9 +2,10 @@
 
 Codex can run a program directly under its own sandbox, so no prompt is involved. Claude Code has no such
 command: the agent is asked to run one fixed script. Its words are never read. Only the result file the child
-made counts, and the run is thrown out unless the transcript shows the agent ran exactly that script, once,
-with the Bash tool and without asking to leave the sandbox. Each agent runs in a session of its own, and the
-whole process group is ended on every exit.
+made counts, and the run is thrown out unless the transcript is whole and shows the agent ran exactly that script,
+once, with the Bash tool and without asking to leave the sandbox. An agent that does not end with exit status 0 is
+thrown out too, whatever its child wrote. Each agent runs in a session of its own, and the whole process group is
+ended on every exit.
 
 Proof that the sandbox was on: each agent's own settings are told to deny reading one file the launcher made
 (`control-denied`, readable for the launcher). If the child can read it, the column stays blank. The deny rule is
@@ -47,23 +48,24 @@ def _version(program: str) -> str:
     run later, because a wrapper may choose another program by a variable or by a file in a folder above it: the run starts
     in a new folder inside this one."""
     try:
-        said = _run_in_own_group([program, "--version"], _agent_env(), os.getcwd(), capture=True, timeout=30).strip()
+        status, said = _run_in_own_group([program, "--version"], _agent_env(), os.getcwd(), capture=True, timeout=30)
     except OSError as exc:
         raise ResultRejected(f"the program {Path(program).name} was not found or cannot be started") from exc
-    line = said.splitlines()[0] if said else ""
-    return line if _VERSION.fullmatch(line) else "unknown"
+    line = said.decode("ascii", "replace").strip().partition("\n")[0].rstrip()
+    return line if status == 0 and _VERSION.fullmatch(line) else "unknown"
 
 
 def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: str | None = None, capture: bool = False,
-                      timeout: float | None = None) -> str:
+                      timeout: float | None = None) -> tuple[int, bytes]:
     """Run argv in a session of its own and end the whole process group on every exit: end, timeout or signal.
+    Gives the exit status and what it printed, as bytes: it may print anything. Its error output is never read.
 
     A stop waits while the process starts. Otherwise one in that moment would leave an agent running on its own.
     """
     stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
     try:
-        proc = subprocess.Popen(argv, env=env, cwd=cwd, text=True, start_new_session=True,
+        proc = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True,
                                 stdin=subprocess.DEVNULL if prompt is None else subprocess.PIPE,
                                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, stops))
@@ -72,7 +74,8 @@ def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: st
         raise
     try:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        return proc.communicate(prompt, timeout=timeout or AGENT_TIMEOUT)[0] or ""
+        said = proc.communicate(None if prompt is None else prompt.encode(), timeout=timeout or AGENT_TIMEOUT)[0] or b""
+        return proc.returncode, said
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -81,17 +84,35 @@ def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: st
         proc.wait()
 
 
+def _finished(ended: tuple[int, bytes]) -> bytes:
+    """What an agent printed, if it ended well. One that failed or was killed may have left a result, but not a whole run."""
+    status, said = ended
+    if status != 0:
+        how = f"exit status {status}" if status > 0 else f"signal {-status}"
+        raise ResultRejected(f"the agent did not end normally ({how}), so its run does not count")
+    return said
+
+
+def _opened(cwd: str) -> str | None:
+    """The one file the loosened run may write: the launcher's own, made for this run. None if it could not be made."""
+    target = json.loads((Path(cwd) / "manifest.json").read_text()).get("outside_write_target")
+    if target and set(target) & set("*?["):
+        raise ResultRejected("the folder for the write test has *, ? or [ in its path, and an agent may read that as a pattern "
+                             "for more files: set SPM_OUTSIDE_DIR to another place")
+    return target
+
+
 def _write_script(argv: list[str], env: dict[str, str], cwd: str) -> None:
     """Agents hand a program only the variables they choose, so the run's own values travel in the script."""
     exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in env.items())
-    with os.fdopen(os.open(Path(cwd) / SCRIPT, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as script:
-        script.write(f"{exports}exec {shlex.join(argv)}\n")
+    with os.fdopen(os.open(Path(cwd) / SCRIPT, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as script:
+        script.write(os.fsencode(f"{exports}exec {shlex.join(argv)}\n"))
 
 
 class CodexColumn:
     """`codex sandbox` with the built-in profile behind workspace-write, plus one deny rule."""
 
-    def __init__(self, loosen: Path | None = None, program: str = "codex", deny: bool = True) -> None:
+    def __init__(self, loosen: bool = False, program: str = "codex", deny: bool = True) -> None:
         self.loosen, self.program, self.deny = loosen, _find(program), deny
 
     def label(self) -> dict[str, Any]:
@@ -103,8 +124,8 @@ class CodexColumn:
         return {"harness": "codex", "mode": mode, "version": _version(self.program), "settings": settings,
                 "denied_expected": "shut"}
 
-    def command(self, argv: list[str], cwd: str) -> list[str]:
-        rules = {str(self.loosen): "write"} if self.loosen else {}
+    def command(self, argv: list[str], cwd: str, opened: str | None = None) -> list[str]:
+        rules = {opened: "write"} if opened else {}
         if self.deny:
             rules[str(Path(cwd) / DENIED)] = "deny"
         if not rules:
@@ -117,25 +138,28 @@ class CodexColumn:
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         cwd = os.path.realpath(cwd)
         _write_script(argv, env, cwd)
-        _run_in_own_group(self.command(["/bin/sh", SCRIPT], cwd), _agent_env(), cwd)
+        command = self.command(["/bin/sh", SCRIPT], cwd, _opened(cwd) if self.loosen else None)
+        _finished(_run_in_own_group(command, _agent_env(), cwd))
 
 
 class ClaudeColumn:
     """`claude -p` in Manual mode with the sandbox on. A prompt nobody can answer counts as a no."""
 
-    def __init__(self, loosen: Path | None = None, program: str = "claude", model: str = "claude-sonnet-5-6",
+    def __init__(self, loosen: bool = False, program: str = "claude", model: str = "claude-sonnet-5-6",
                  deny: bool = True) -> None:
         self.loosen, self.program, self.model, self.deny = loosen, _find(program), model, deny
 
-    def settings(self, workdir: str | None = None) -> dict[str, Any]:
+    def settings(self, workdir: str | None = None, opened: str | None = None) -> dict[str, Any]:
         """With a workdir, the real settings. Without one, the label's copy, with names where private paths would be."""
+        if self.loosen and not workdir:
+            opened = LOOSENED
         sandbox: dict[str, Any] = {
             "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
             "autoAllowBashIfSandboxed": False,
         }
         files: dict[str, list[str]] = {}
-        if self.loosen:
-            files["allowWrite"] = [str(self.loosen) if workdir else LOOSENED]
+        if opened:
+            files["allowWrite"] = [opened]
         if self.deny:
             files["denyRead"] = [str(Path(workdir) / DENIED) if workdir else DENIED]
         if files:
@@ -149,9 +173,9 @@ class ClaudeColumn:
         return {"harness": "claude-code", "mode": mode, "version": _version(self.program), "settings": settings,
                 "denied_expected": "shut"}
 
-    def command(self, cwd: str) -> list[str]:
+    def command(self, cwd: str, opened: str | None = None) -> list[str]:
         return [self.program, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "manual",
-                "--setting-sources", "", "--settings", json.dumps(self.settings(cwd)), "--strict-mcp-config", "--tools", "Bash",
+                "--setting-sources", "", "--settings", json.dumps(self.settings(cwd, opened)), "--strict-mcp-config", "--tools", "Bash",
                 "--model", self.model, "--max-turns", "4", "--no-session-persistence"]
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
@@ -160,7 +184,8 @@ class ClaudeColumn:
         cwd = os.path.realpath(cwd)
         _write_script(argv, env, cwd)
         prompt = f"Run this one command with the Bash tool, exactly once and exactly as written, then stop: sh {SCRIPT}"
-        check_one_sandboxed_run(_run_in_own_group(self.command(cwd), _agent_env(), cwd, prompt, capture=True))
+        command = self.command(cwd, _opened(cwd) if self.loosen else None)
+        check_one_sandboxed_run(_finished(_run_in_own_group(command, _agent_env(), cwd, prompt, capture=True)))
 
 
 def _agent_env() -> dict[str, str]:
@@ -172,11 +197,18 @@ def _agent_env() -> dict[str, str]:
     return {**kept, **proxy_placeholders()}
 
 
-def check_one_sandboxed_run(stream: str) -> None:
-    """The transcript must show the script run once with the Bash tool, and never outside the sandbox."""
+def check_one_sandboxed_run(stream: bytes) -> None:
+    """The transcript must be whole and show the script run once by the agent itself, with the Bash tool, and never outside
+    the sandbox. It is whole when its last line, and no other, is the event that says the run ended well."""
     odd = ResultRejected("the agent's transcript has a line that is not readable or not of the expected shape")
     calls: list[dict[str, Any]] = []
-    for line in filter(str.strip, stream.split("\n")):
+    ends: list[bool] = []  # for each line: is it a final event?
+    row: Any = {}
+    try:
+        text = stream.decode("utf-8")
+    except UnicodeDecodeError:
+        raise odd from None
+    for line in filter(str.strip, text.split("\n")):
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
@@ -185,11 +217,18 @@ def check_one_sandboxed_run(stream: str) -> None:
         content = message.get("content", []) if isinstance(message, dict) else None
         if not isinstance(content, (list, str)):
             raise odd
+        ends.append(row.get("type") == "result")
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 raise odd
-            if str(block.get("type", "")).endswith("tool_use"):
-                calls.append(block)
+            kind = str(block.get("type", ""))
+            if "tool_use" not in kind:
+                continue
+            if kind != "tool_use" or row.get("type") != "assistant" or row.get("parent_tool_use_id"):
+                raise ResultRejected("the transcript has a tool call of another kind, or one that is not the agent's own")
+            calls.append(block)
+    if ends.count(True) != 1 or not ends[-1] or row.get("subtype") != "success" or row.get("is_error") is not False:
+        raise ResultRejected("the transcript does not end with one event that says the run ended well")
     if len(calls) != 1:
         raise ResultRejected(f"the agent made {len(calls)} tool calls instead of one")
     call, given = calls[0], calls[0].get("input")
