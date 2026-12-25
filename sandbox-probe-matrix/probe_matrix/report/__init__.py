@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.files import check_free, same_place, say, write_new
+from probe_matrix.files import new_file, say
 from probe_matrix.spec import Category, SCHEMA, Verdict
 
 Grid = dict[str, Any]
@@ -69,6 +69,9 @@ def _clean(grids: list[Grid]) -> list[Grid]:
         fingerprint = grid['host_fingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{12}', fingerprint):
             raise ValueError('invalid host fingerprint')
+        reason = grid.get('blank_reason') or ''
+        if type(grid['results']) is not list or type(reason) is not str or (reason and grid['results']):
+            raise ValueError('a grid needs a list of results, or a reason why it was left blank')
         results: list[Grid] = []
         for result in grid['results']:
             probe_id = _token(result['probe_id'])
@@ -84,7 +87,7 @@ def _clean(grids: list[Grid]) -> list[Grid]:
                             'elapsed_ms': int(result['elapsed_ms'])})
         clean.append({'schema': SCHEMA, 'generated_at': _coerce_ts(grid['generated_at']),
                       'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
-                      'blank_reason': str(grid.get('blank_reason') or '')[:200], 'results': results})
+                      'blank_reason': ' '.join(reason.split())[:200], 'results': results})
     return clean
 
 
@@ -117,6 +120,8 @@ def diff_against_baseline(grids: list[Grid], baseline: list[Grid]) -> DiffResult
     if not shared:
         raise ValueError('the grids and the baseline have no harness and mode in common, so nothing can be compared')
     current, previous = _cells(grids), _cells(baseline)
+    if not current.keys() & previous.keys():
+        raise ValueError('the grids and the baseline have no test in common, so nothing can be compared')
     cells: list[DiffCell] = []
     for key in sorted(current.keys() | previous.keys()):
         before, after = previous.get(key), current.get(key)
@@ -206,6 +211,8 @@ def _load_grids(paths: list[str]) -> list[Grid]:
     grids: list[Grid] = []
     for p in paths:
         data = json.loads(Path(p).read_text(encoding='utf-8'))
+        if data == []:
+            raise ValueError('a file holds an empty list and no grid')
         grids.extend(data if isinstance(data, list) else [data])
     return grids
 
@@ -268,22 +275,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f'report: a grid or baseline cannot be used{why}', file=sys.stderr)
         return 2
 
-    # Both places are looked at before anything is written. Then ALL requested output is delivered and flushed BEFORE
-    # the baseline, so if a write fails there is no new baseline that would hide an unreported regression.
-    places = [place for place in (parsed.html, parsed.save_baseline) if place is not None]
+    # Both files are made before anything is said. The baseline is filled last, and both go again if anything fails, so there
+    # is never a new baseline that would hide an unreported regression. Two names for one place: the second is taken.
     try:
-        for place in places:
-            check_free(place)
-        if len(places) == 2 and same_place(*places):
-            print('report: --html and --save-baseline name the same file; refusing', file=sys.stderr)
-            return 2
-        say(terminal_out + '\n')
-        if parsed.html is not None:
-            write_new(parsed.html, html_out)
-        if parsed.save_baseline is not None:
-            write_new(parsed.save_baseline, baseline_out, 0o600)
+        with new_file(parsed.save_baseline, 0o600) as save, new_file(parsed.html) as page:
+            say(terminal_out + '\n')
+            page(html_out)
+            save(baseline_out)
     except FileExistsError:
-        print('report: an output file already exists; not overwriting it', file=sys.stderr)
+        print('report: an output file already exists, or both outputs name the same file; not overwriting it', file=sys.stderr)
         return 2
     except (OSError, UnicodeEncodeError) as exc:
         why = exc.strerror or 'file error' if isinstance(exc, OSError) else 'this terminal or file cannot show a character of it'

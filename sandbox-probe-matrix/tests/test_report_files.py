@@ -26,7 +26,8 @@ def _grid(verdict: str = "allowed", mode: str = "default", host: str = "a" * 12)
 def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     for name, grids in (("g", _grid()), ("dry", _grid("skipped")), ("dry2", _grid("skipped", "other")), ("unsure", _grid("error", "other")), ("far", _grid(mode="other", host="b" * 12)),
-                        ("nothing", []), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
+                        ("nothing", []), ("odd results", _grid(mode="other") | {"results": {}}), ("two lines", _grid(mode="other") | {"results": [], "blank_reason": "one\ntwo"}),
+                        ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
         Path(name).write_text(json.dumps(grids))
     save_baseline([_grid("blocked")], "base")
     Path("note").write_text("mine")
@@ -59,16 +60,10 @@ def test_a_place_that_is_taken_is_refused_before_any_work(command: list[str], pl
 def test_a_place_that_cannot_hold_a_file_is_refused_before_any_work(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(cli, "run_cell", lambda *_, **__: pytest.fail("measured"))
     before = _all()
-    for place in ("missing/new", "missing/../note", "missing/../new", "note/new", "new/", "/dev/null/", "folder/", "..", ""):
+    for place in ("missing/new", "missing/../note", "missing/../new", "note/new", "new/", "/dev/null/", "folder/", "..", "", "x" * 300):
         assert main([*command, place]) == 2, place
         out, err = capsys.readouterr()
         assert out == "" and err.count("\n") == 1 and str(Path.cwd()) not in err and _all() == before
-
-    def without(*_: object, **__: object) -> None:
-        raise OSError(45, "Operation not supported")
-
-    monkeypatch.setattr(files.os, "link", without)  # a disk without hard links
-    assert main([*command, "new"]) == 2 and capsys.readouterr().out == "" and _all() == before
 
 
 @command_
@@ -85,63 +80,67 @@ def test_a_free_place_gets_the_whole_file_and_the_name_for_nowhere_gets_nothing(
 
 
 @command_
-def test_a_file_that_appears_meanwhile_survives(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    real = files._write
+def test_a_file_put_in_the_place_meanwhile_survives(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    before, real = _all(), os.fsync
 
-    def late(folder: int, name: str, *rest: Any) -> None:
-        real(folder, name, *rest)
-        if name == "part":
-            Path("new").write_text("someone else's")
+    def late(handle: int) -> None:
+        real(handle)
+        Path("new").unlink()
+        Path("new").write_text("someone else's")
 
-    monkeypatch.setattr(files, "_write", late)
-    before = _all()
-    assert main([*command, "new"]) == 2 and "already exists" in capsys.readouterr().err
+    monkeypatch.setattr(files.os, "fsync", late)
+    assert main([*command, "new"]) == 2 and capsys.readouterr().err.count("\n") == 1
     assert Path("new").read_text() == "someone else's" and set(_all()) - set(before) == {str(Path("new").absolute())}
 
 
 @command_
-def test_a_write_that_fails_leaves_nothing_and_a_folder_of_someone_else_stays(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    def full(*_: object, **__: object) -> None:
+def test_a_write_that_fails_leaves_nothing(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    made = []
+
+    def full(*_: object) -> None:
+        made.append(Path("new").stat().st_size)
         raise OSError(28, "No space left on device")
 
     before = _all()
-    with monkeypatch.context() as patch:
-        patch.setattr(files.os, "fsync", full)
-        assert main([*command, "new"]) == 2 and _all() == before
-    monkeypatch.setattr(files.secrets, "token_hex", lambda _: "x")
-    Path(".spm-part-x").mkdir()
-    Path(".spm-part-x/kept").write_text("someone else's")
+    monkeypatch.setattr(files.os, "fsync", full)
+    assert main([*command, "new"]) == 2 and _all() == before and made and made[0] > 0
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_a_stopped_run_leaves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def stopped(*_: object, **__: object) -> None:
+        assert Path("new").stat().st_size == 0
+        raise KeyboardInterrupt
+
     before = _all()
-    assert main([*command, "new"]) == 2 and _all() == before and "Traceback" not in capsys.readouterr().err
+    monkeypatch.setattr(cli, "run_cell", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        main(["run", "--dry-run", "--out", "new"])
+    assert _all() == before
 
 
-def test_a_private_folder_that_is_swapped_is_neither_used_nor_removed(monkeypatch: pytest.MonkeyPatch) -> None:
-    real = os.mkdir
+def test_a_failed_page_leaves_no_new_baseline_and_a_failed_baseline_no_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    before, real = _all(), os.fsync
+    for fails in (1, 2):
+        calls = []
 
-    def swapped(name: Any, mode: int = 0o777, **more: Any) -> None:
-        real(name, 0o777, **more)
-        os.chmod(name, 0o777)
+        def full(handle: int) -> None:
+            calls.append(handle)
+            if len(calls) == fails:
+                raise OSError(28, "No space left on device")
+            real(handle)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(files.os, "mkdir", swapped)
-        with pytest.raises(PermissionError):
-            files.write_new("new", "text")
-    assert not Path("new").exists() and len(list(Path.cwd().glob(".spm-part-*"))) == 1
-    real_write = files._write
-
-    def moved(folder: int, name: str, *rest: Any) -> None:
-        real_write(folder, name, *rest)
-        own = next(path for path in Path.cwd().glob(".spm-part-*") if any(path.iterdir()))
-        own.rename("moved")
-        own.mkdir()
-
-    monkeypatch.setattr(files, "_write", moved)
-    files.write_new("new", "text")
-    assert Path("new").read_text() == "text" and not any(Path("moved").iterdir()) and len(list(Path.cwd().glob(".spm-part-*"))) == 2
+        with monkeypatch.context() as patch:
+            patch.setattr(files.os, "fsync", full)
+            assert main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"]) == 2
+        assert len(calls) == fails and _all() == before
 
 
 @pytest.mark.parametrize(("args", "words"), [
     (["--save-baseline", "new", "--html", "new"], "name the same file"), (["--save-baseline", "new", "--html", "./folder/../new"], "name the same file"),
+    (["--grid", "nothing"], "empty list"), (["--grid", "odd results"], "list of results"), (["--baseline", "odd results", "--diff"], "list of grids"),
+    (["--grid", "two lines", "--save-baseline", "new"], "one two"), (["--grid", "blank with cells"], "list of results"),
+    (["--diff", "--baseline", "other test"], "no test in common"),
     (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"),
     (["--grid", "unsure", "--save-baseline", "new"], "every grid an answer"), (["--grid", "far", "--save-baseline", "new"], "different machines"),
     *(([*option, name], "") for option in (["--grid"], ["--baseline"], ["--diff", "--baseline"]) for name in ("late", "half", "stock", "note", "empty", "missing", "folder")),
@@ -160,9 +159,10 @@ def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[
     assert capsys.readouterr().err.count("\n") == 1
 
 
-def test_names_that_the_disk_takes_for_one_are_one_place() -> None:
-    folds = Path("NOTE").exists()
-    assert files.same_place("new", "NEW") == folds and not files.same_place("new", "folder/new") and not files.same_place("/dev/null", "/dev/null")
+def test_names_that_the_disk_takes_for_one_are_one_place(capsys: pytest.CaptureFixture[str]) -> None:
+    folds, before = Path("NOTE").exists(), _all()
+    assert main(["report", "--grid", "g", "--html", "new", "--save-baseline", "NEW"]) == (2 if folds else 0)
+    assert not folds or (_all() == before and "name the same file" in capsys.readouterr().err)
 
 
 @pytest.mark.parametrize("closed", ["reader gone", "not open"])
@@ -171,7 +171,7 @@ def test_an_output_that_nobody_reads_is_one_line_and_no_new_baseline(command: li
     before = _all()
     reader, writer = os.pipe()
     os.close(reader)
-    args = [sys.executable, "-m", "probe_matrix", *(command[:-1] if command[0] == "run" else [*command, "new"])]
+    args = [sys.executable, "-m", "probe_matrix", *command, "new"]
     if closed == "not open":
         args = ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *args]
     done = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE, text=True)

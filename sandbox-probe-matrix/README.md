@@ -39,16 +39,17 @@ A grid with a `blank_reason` has no cells. The report shows the reason, and `--d
 
 `report --html`, `report --save-baseline` and `run --out` write a new file and never replace anything: a link, a folder, a
 pipe, a device and an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. The folder
-must exist, and its disk must know hard links. To renew a baseline, save it under a new name and then move it. The old one
-may be compared in the same command:
+must exist. The file is made before any work and filled at the end. If something fails it is removed; if `spm` is killed, an
+empty or unfinished file can stay. To renew a baseline, save it under a new name and then move it. The old one may be compared
+in the same command:
 
 ```bash
 uv run spm report --grid GRID.json --baseline baseline.json --diff --save-baseline new.json && mv new.json baseline.json
 ```
 
 A baseline needs at least one grid, all from one machine, and in each one test that was allowed or blocked. Only you can read
-the new file. `--diff` needs a harness and mode that both sides have, measured on the same machine. A refusal of `report`, and
-an output that cannot be written, is one line and exit code 2.
+the new file. `--diff` needs a harness and mode that both sides have, measured on the same machine, and a test in common. A
+grid, a baseline or an output that `report` refuses is one line and exit code 2.
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
