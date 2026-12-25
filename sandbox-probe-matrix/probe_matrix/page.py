@@ -39,7 +39,7 @@ def _head(name: str, grid: dict[str, Any] | None) -> str:
     elif grid.get("blank_reason"):
         note = f"left blank: {grid['blank_reason']}"
     else:
-        note = f"{grid['version']}, {grid['mode']}"
+        note = f"{'version unknown' if grid['version'] == 'unknown' else grid['version']}, {grid['mode']}"
     return f"<th>{escape(name)}<small>{escape(note)}</small></th>"
 
 

@@ -144,8 +144,8 @@ tested". A path to it with `*`, `?` or `[` is refused, because an agent may read
 its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
 
 `page` takes one grid per harness. It refuses a grid from another Mac, a grid that does not
-carry the recorded sheet's hash, a loosened run, a grid without proof that its controls passed, a file
-that is not a grid, and an output file that exists.
-`changed` refuses blank grids, odd files, and runs of different harnesses, machines or modes;
-a loosened run may be compared with its strict one. It names both versions when they differ, and exits with
-1 when a cell changed and 0 when none did. A refusal exits with 2 and says why, in both commands.
+carry the recorded sheet's hash, a loosened run, and an output file that exists.
+`changed` refuses blank grids and runs of different harnesses, machines or modes;
+a loosened run may be compared with its strict one. It names both versions when they differ, says when one is
+unknown, and exits with 1 when a cell changed and 0 when none did. Both commands refuse a file that is not
+a grid and a grid without proof that its controls passed. A refusal exits with 2 and says why.

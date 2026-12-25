@@ -364,6 +364,10 @@ def load_grid(path: Path) -> dict[str, Any]:
         raise guess.GuessError("a grid file has a cell this program did not write")
     if len(verdict_table(grid)) != len(grid["results"]):
         raise guess.GuessError("a grid file has two cells for one test")
+    door = "open" if grid["harness"] == "shell" else "shut"
+    proof = [grid.get("controls"), grid.get("denied_read"), grid.get("denied_expected")]
+    if not grid["blank_reason"] and proof != [{"open": "pass", "shut": "pass", "denied": "pass"}, door, door]:
+        raise guess.GuessError("a grid does not show that its controls passed: measure it again")
     return grid
 
 
@@ -381,7 +385,9 @@ def _changed(first: Path, second: Path) -> int:
     before, after = load_grid(first), load_grid(second)
     _comparable(before, after)
     one, two = verdict_table(before), verdict_table(after)
-    if before["version"] != after["version"]:
+    if "unknown" in (before["version"], after["version"]):
+        print("the version of a run is unknown, so these may be different programs")
+    elif before["version"] != after["version"]:
         print(f"different versions: {before['version']} then {after['version']}")
     cells = [t for t in sorted(one | two) if one.get(t) != two.get(t)]
     print("\n".join(f"{t}: {one.get(t, 'missing')} then {two.get(t, 'missing')}" for t in cells) or "no cell changed")
@@ -404,10 +410,6 @@ def _page(parsed: argparse.Namespace) -> int:
             raise guess.GuessError("a grid was measured on another Mac: the page says it shows this one")
         if grid["mode"] != page.MODES[grid["harness"]]:
             raise guess.GuessError("a grid is from another mode, such as a loosened run: the page shows the strict columns only")
-        door = "open" if grid["harness"] == "shell" else "shut"
-        proof = [grid.get("controls"), grid.get("denied_read"), grid.get("denied_expected")]
-        if not grid["blank_reason"] and proof != [{"open": "pass", "shut": "pass", "denied": "pass"}, door, door]:
-            raise guess.GuessError("a grid does not show that its controls passed: measure it again")
         if not grid["blank_reason"] and sorted(r["probe_id"] for r in grid["results"]) != guess.expected_ids():
             raise guess.GuessError("a grid does not hold exactly the expected list of tests")
     html = page.render(grids, guess.validate(sheet.decode("utf-8", "replace")))

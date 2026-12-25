@@ -12,11 +12,15 @@ from .test_column import _isolate  # noqa: F401  (the fixture is used by every t
 from .test_guess import filled
 
 
+PASSED = {"open": "pass", "shut": "pass", "denied": "pass"}
+
+
 # ---- the page and the comparison say only what they have checked --------------
 
 def _grid(harness: str, blank: str = "", **verdicts: str) -> dict[str, object]:
     results = [{"probe_id": t, "verdict": verdicts.get(t.replace(".", "_").replace("-", "_"), "allowed")} for t in guess.sheet_ids()]
-    return {"schema": SCHEMA, "harness": harness, "mode": "m", "version": "v", "blank_reason": blank, "results": [] if blank else results}
+    door = "open" if harness == "shell" else "shut"
+    return {"controls": PASSED, "denied_read": door, "denied_expected": door, "schema": SCHEMA, "harness": harness, "mode": "m", "version": "v", "blank_reason": blank, "results": [] if blank else results}
 
 
 def test_the_page_lists_wrong_guesses_and_leaves_failed_columns_blank() -> None:
@@ -41,11 +45,8 @@ def test_the_page_escapes_what_a_grid_says() -> None:
     assert "<script>" not in html and "&lt;script&gt;" in html and "<i>" not in html and "&lt;i&gt;1&lt;/i&gt;" in html and "<u>" not in html
 
 
-PASSED = {"open": "pass", "shut": "pass", "denied": "pass"}
-
-
 def _measured(tmp_path: Path, name: str, sha: str | None = None, **fields: object) -> Path:
-    grid = _grid("codex") | {"controls": PASSED, "host_fingerprint": host_fingerprint(), "mode": "workspace-write", "denied_expected": "shut", "denied_read": "shut",
+    grid = _grid("codex") | {"host_fingerprint": host_fingerprint(), "mode": "workspace-write",
                              "guess_sha256": sha or guess.sha256_file(tmp_path / "sheet.md")} | fields
     (tmp_path / name).write_text(json.dumps(grid))
     return tmp_path / name
@@ -131,6 +132,9 @@ def test_changed_lists_only_cells_that_differ(tmp_path: Path, capsys: pytest.Cap
     (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a", "version": "w"}))
     assert main(["changed", str(tmp_path / "a"), str(tmp_path / "c")]) == 0
     assert capsys.readouterr().out == "different versions: v then w\nno cell changed\n"
+    (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a", "version": "unknown"}))
+    assert main(["changed", str(tmp_path / "c"), str(tmp_path / "c")]) == 0
+    assert "version of a run is unknown" in capsys.readouterr().out and "version unknown, m" in page.render([_grid("codex") | {"version": "unknown"}], {t: ["o"] * 3 for t in guess.sheet_ids()})
 
 
 def test_changed_refuses_blank_grids_odd_files_and_runs_that_are_not_alike(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -139,8 +143,8 @@ def test_changed_refuses_blank_grids_odd_files_and_runs_that_are_not_alike(tmp_p
         return str(tmp_path / name)
 
     good, blank = made("g"), made("b", blank_reason="control failed: x", results=[])
-    for bad, words in ((blank, "blank column"), (made("h", harness="shell"), "harness"), (made("m", host_fingerprint="b" * 12), "host fingerprint"),
-                       (made("d", mode="read-only"), "differ in mode"), (made("u", harness="other"), "does not know"), (made("v", results="x"), "shape")):
+    for bad, words in ((blank, "blank column"), (made("h", harness="shell", denied_read="open", denied_expected="open"), "harness"), (made("m", host_fingerprint="b" * 12), "host fingerprint"),
+                       (made("d", mode="read-only"), "differ in mode"), (made("u", harness="other"), "does not know"), (made("v", results="x"), "shape"), (made("c", denied_read="open"), "controls passed")):
         assert main(["changed", good, bad]) == 2 and words in capsys.readouterr().err
     (tmp_path / "broken").write_text("{")
     assert main(["changed", good, str(tmp_path / "broken")]) == 2 and "cannot be read" in capsys.readouterr().err
