@@ -41,12 +41,17 @@ Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 ```bash
 uv run spm guess init --out SHEET.md     # blank guess sheet (keep it outside git)
 uv run spm guess check SHEET.md          # validate, record SHA-256 and time next to it
-uv run spm column --harness shell        # launcher -> measuring child -> signed result
+uv run spm column --harness shell --out OUTSIDE/shell.json   # launcher -> measuring child -> signed result
 ```
 
-A column first passes two controls (a launcher-made readable file inside the
-project, and a launcher-made unreadable file); if either reads wrong the column
-is blank with the reason. The launcher keeps a one-time token and accepts only a
+A column first passes three controls. Two are plain file permissions and pass with or
+without a sandbox: a launcher-made readable file inside the project, and a launcher-made
+unreadable one. The third is a readable file that a confined column's own settings are
+told to hide. It is the only control that shows confinement was on. If the agent can read
+it, the column is blank with that reason. The plain shell has no confinement, so there it
+must read as open, and each grid says which of the two was expected (`denied_expected`).
+A blank column exits with 1. Results never go inside a git repository (`--out` is refused
+there). The launcher keeps a one-time token and accepts only a
 result file signed with it (HMAC-SHA256) whose settings hash matches. Agent
 columns (`--harness claude-code|codex`) refuse to run until a recorded guess
 hash exists (`--guess-sheet` or `SPM_GUESS_SHEET`). The write test opens an

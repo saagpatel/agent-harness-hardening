@@ -20,3 +20,9 @@ def stable_install_id(monkeypatch, tmp_path_factory):
     # Give host_fingerprint a writable, isolated per-session id location so tests
     # never touch the real cache and never raise HostIdentityUnavailable.
     monkeypatch.setenv("SPM_SALT_DIR", str(tmp_path_factory.mktemp("spm-id")))
+
+
+@pytest.fixture(autouse=True)
+def no_recorded_sheet_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A recorded sheet in the environment would let a test start a real, billed agent.
+    monkeypatch.delenv("SPM_GUESS_SHEET", raising=False)

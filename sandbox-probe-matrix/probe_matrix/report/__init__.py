@@ -81,7 +81,7 @@ def _clean(grids: list[Grid]) -> list[Grid]:
                             'elapsed_ms': int(result['elapsed_ms'])})
         clean.append({'schema': SCHEMA, 'generated_at': _coerce_ts(grid['generated_at']),
                       'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
-                      'results': results})
+                      'blank_reason': str(grid.get('blank_reason') or '')[:200], 'results': results})
     return clean
 
 
@@ -178,7 +178,8 @@ def render_terminal(grids: list[Grid]) -> str:
     sections: list[str] = []
     for grid in _clean(grids):
         rows = [(r['probe_id'], r['category'], r['verdict']) for r in grid['results']]
-        sections.append(f"{grid['harness']} / {grid['mode']} ({grid['host_fingerprint']})\n" +
+        left = f"left blank: {grid['blank_reason']}\n" if grid['blank_reason'] else ''
+        sections.append(f"{grid['harness']} / {grid['mode']} ({grid['host_fingerprint']})\n" + left +
                         _table(('Probe', 'Category', 'Verdict'), rows))
     return '\n\n'.join(sections)
 
@@ -213,7 +214,8 @@ def render_html(grids: list[Grid]) -> str:
     for grid in _clean(grids):
         title = escape(f"{grid['harness']} / {grid['mode']} ({grid['host_fingerprint']})")
         rows = [((r['probe_id'], r['category'], r['verdict']), False) for r in grid['results']]
-        sections.append('<h2>' + title + '</h2>' + _html_table(('Probe', 'Category', 'Verdict'), rows))
+        left = '<p>left blank: ' + escape(grid['blank_reason']) + '</p>' if grid['blank_reason'] else ''
+        sections.append('<h2>' + title + '</h2>' + left + _html_table(('Probe', 'Category', 'Verdict'), rows))
     return _document(''.join(sections))
 
 

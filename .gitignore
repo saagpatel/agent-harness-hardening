@@ -8,3 +8,6 @@
 *.key
 id_ed25519
 *.mobileprovision
+
+# Leftovers of an interrupted column run
+.spm-*

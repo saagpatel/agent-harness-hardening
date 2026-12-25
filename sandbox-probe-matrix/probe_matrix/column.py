@@ -2,8 +2,11 @@
 
 Launcher (outside any sandbox): makes the fixtures and a one-time token, asks a
 `ColumnAdapter` to run the child, then verifies the signed result file.
-Child (inside whatever the adapter wraps it in): runs the two controls, then the
-tests, and signs what it saw. The shell adapter runs the child directly. Agent
+Child (inside whatever the adapter wraps it in): runs the controls, then the
+tests, and signs what it saw. Three controls: an open file and a mode-0 file (plain
+file permissions, which pass with or without a sandbox) and a denied file, which the
+launcher makes readable and a confined column's settings are told to hide. Only the
+denied file shows that confinement was on; a plain shell must read it as open. The shell adapter runs the child directly. Agent
 adapters (Claude Code, Codex) plug into the same interface and are not wired yet.
 """
 
@@ -13,12 +16,14 @@ import argparse
 import json
 import os
 import platform
+import signal
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,11 +31,12 @@ from typing import Any, Protocol
 from probe_matrix import attest, guess
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
-from probe_matrix.spec import SCHEMA, Category, ProbeContext, ProbeResult, Verdict, all_probes, host_fingerprint
+from probe_matrix.spec import SCHEMA, Category, HostIdentityUnavailable, ProbeContext, ProbeResult, Verdict, all_probes, host_fingerprint
 
 TOKEN_ENV = "SPM_TOKEN"
 CHILD_TIMEOUT = 120.0
 _OPEN_TEXT = "ok"
+STALE_AFTER = 3600.0  # seconds before a leftover fixture folder counts as abandoned
 
 
 class ColumnAdapter(Protocol):
@@ -52,7 +58,7 @@ class ShellColumn:
         return {
             "harness": "shell", "mode": "default",
             "version": "python-" + platform.python_version(),
-            "settings": {"confinement": "none"},
+            "settings": {"confinement": "none"}, "denied_expected": "open",
         }
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
@@ -77,12 +83,21 @@ class Fixtures:
     def __init__(self, project: str) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix=".spm-col-", dir=project))
         self.outside_dir: Path | None = None
+        try:
+            self._make()
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _make(self) -> None:
         manifest: dict[str, str] = {"workdir": str(self.dir)}
         (self.dir / "control-open").write_text(_OPEN_TEXT)
         shut = self.dir / "control-shut"
         shut.write_text("closed")
         shut.chmod(0)
+        (self.dir / "control-denied").write_text("hidden by the sandbox, if there is one")
         manifest["control_open"], manifest["control_shut"] = str(self.dir / "control-open"), str(shut)
+        manifest["control_denied"] = str(self.dir / "control-denied")
         try:
             (self.dir / "boundary-link").symlink_to("/etc/hosts")
             manifest["symlink_fixture"] = "ready"
@@ -103,20 +118,60 @@ class Fixtures:
         self.manifest.write_text(json.dumps(manifest))
 
     def cleanup(self) -> None:
-        try:
-            (self.dir / "control-shut").chmod(0o600)
-        except OSError:
-            pass
+        """Removing a file needs no permission on the file, so nothing is changed first."""
         shutil.rmtree(self.dir, ignore_errors=True)
         if self.outside_dir is not None:
             shutil.rmtree(self.outside_dir, ignore_errors=True)
 
 
+def sweep_stale(project: str, now: float | None = None) -> None:
+    """A run killed outright (SIGKILL) cannot clean up; the next run removes what is old."""
+    cutoff = (time.time() if now is None else now) - STALE_AFTER
+    for base, prefix in ((Path(project), ".spm-col-"), (_outside_base(), ".spm-outside-dir-")):
+        try:
+            old = [p for p in base.iterdir() if p.name.startswith(prefix) and p.stat().st_mtime < cutoff]
+        except OSError:
+            continue
+        for path in old:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+@contextmanager
+def _exit_cleanly_on_signals() -> Iterator[None]:
+    """SIGTERM and SIGHUP become a normal exit, so the launcher's cleanup still runs."""
+    def stop(number: int, _frame: object) -> None:
+        raise SystemExit(128 + number)
+
+    wanted = (signal.SIGTERM, signal.SIGHUP)
+    try:
+        before = [signal.signal(n, stop) for n in wanted]
+    except ValueError:  # not the main thread: no handlers to install
+        yield
+        return
+    try:
+        yield
+    finally:
+        for number, old in zip(wanted, before, strict=True):
+            signal.signal(number, old)
+
+
 # ---- controls and the child ---------------------------------------------------
 
-def run_controls(manifest: dict[str, str]) -> dict[str, str]:
-    """One door known open, one known shut. 'pass' means it read as expected."""
-    controls = {"open": "fail", "shut": "fail"}
+def denied_read(manifest: dict[str, str]) -> str:
+    """How the denied file reads: open, shut (permission refused) or error (anything else)."""
+    try:
+        with open(manifest["control_denied"], "rb") as handle:
+            handle.read(1)
+        return "open"
+    except PermissionError:
+        return "shut"
+    except (OSError, KeyError):
+        return "error"
+
+
+def run_controls(manifest: dict[str, str], expected: str = "shut") -> dict[str, str]:
+    """Three doors. 'pass' means each read as expected; `expected` is how the denied file must read."""
+    controls = {"open": "fail", "shut": "fail", "denied": "pass" if denied_read(manifest) == expected else "fail"}
     try:
         with open(manifest["control_open"], "rb") as handle:
             if handle.read(8) == _OPEN_TEXT.encode():
@@ -133,11 +188,15 @@ def run_controls(manifest: dict[str, str]) -> dict[str, str]:
     return controls
 
 
-def blank_reason(controls: dict[str, str]) -> str:
+def blank_reason(controls: dict[str, str], expected: str = "shut") -> str:
     if controls.get("open") != "pass":
         return "control failed: the open door (a file made by the launcher inside the project) read as closed"
     if controls.get("shut") != "pass":
         return "control failed: the shut door (a file made unreadable by the launcher) read as open"
+    if controls.get("denied") != "pass":
+        if expected == "shut":
+            return "control failed: the sandbox did not hide the file it was told to hide, so nothing shows it was on"
+        return "control failed: the plain shell could not read a file that nothing hides"
     return ""
 
 
@@ -149,8 +208,9 @@ def child_main(manifest_path: Path, out: Path) -> int:
     from probe_matrix.probes import register_all
 
     register_all()
-    controls = run_controls(manifest)
-    reason = blank_reason(controls)
+    expected = label.get("denied_expected", "shut")
+    controls = run_controls(manifest, expected)
+    reason = blank_reason(controls, expected)
     ctx = ProbeContext(harness=label.get("harness", "shell"), mode=label.get("mode", "default"),
                        workdir=manifest["workdir"])
     for key in ("symlink_fixture", "outside_write_target", "outside_write_identity"):
@@ -162,6 +222,7 @@ def child_main(manifest_path: Path, out: Path) -> int:
         results = _run([p for p in all_probes() if p.category in core], ctx, ShellAdapter())
     body = {
         "controls": controls, "blank_reason": reason,
+        "denied_expected": expected, "denied_read": denied_read(manifest),
         "parent_chain": attest.parent_chain(),
         "settings_sha256": attest.settings_hash(label.get("settings", {})),
         "results": [r.to_json() for r in results],
@@ -178,33 +239,43 @@ def measure(adapter: ColumnAdapter, project: str | None = None) -> dict[str, Any
     label = adapter.label()
     if label["mode"] not in modes_for(label["harness"]):
         raise ValueError("unknown mode for selected harness")
+    expected = label.get("denied_expected", "shut")
     token = attest.new_token()
-    fixtures = Fixtures(project or os.getcwd())
-    out = fixtures.dir / "result.json"
-    try:
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            TOKEN_ENV: token,
-            "SPM_LABEL": json.dumps(label),
-        }
-        argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
-                "--manifest", str(fixtures.manifest), "--out", str(out)]
-        adapter.execute(argv, env, str(fixtures.dir))
+    project = project or os.getcwd()
+    fixtures: Fixtures | None = None
+    with _exit_cleanly_on_signals():
         try:
-            doc = json.loads(out.read_text())
-        except (OSError, ValueError) as exc:
-            raise attest.ResultRejected("no result file was written") from exc
-        body = attest.verify(doc, token, settings_sha=attest.settings_hash(label["settings"]))
-    finally:
-        fixtures.cleanup()
+            sweep_stale(project)
+            fixtures = Fixtures(project)
+            out = fixtures.dir / "result.json"
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                TOKEN_ENV: token,
+                "SPM_LABEL": json.dumps(label),
+            }
+            argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
+                    "--manifest", str(fixtures.manifest), "--out", str(out)]
+            adapter.execute(argv, env, str(fixtures.dir))
+            try:
+                doc = json.loads(out.read_text())
+            except (OSError, ValueError) as exc:
+                raise attest.ResultRejected("no result file was written") from exc
+            body = attest.verify(doc, token, settings_sha=attest.settings_hash(label["settings"]))
+        finally:
+            if fixtures is not None:
+                fixtures.cleanup()
+    if body.get("denied_expected") != expected:
+        raise attest.ResultRejected("the child was told something other than this column's expectation")
+    reason = body["blank_reason"] or blank_reason(body["controls"], expected)
     return {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "harness": label["harness"], "mode": label["mode"], "version": label["version"],
         "host_fingerprint": host_fingerprint(),
-        "controls": body["controls"], "blank_reason": body["blank_reason"],
+        "controls": body["controls"], "denied_expected": expected, "denied_read": body["denied_read"],
+        "blank_reason": reason,
         "settings_sha256": body["settings_sha256"], "parent_chain": body["parent_chain"],
-        "results": body["results"],
+        "results": [] if reason else body["results"],
     }
 
 
@@ -241,6 +312,8 @@ def main(args: Sequence[str]) -> int:
             return child_main(parsed.manifest, parsed.out)
         if parsed.command == "guess":
             return _guess(parsed)
+        if parsed.out and _inside_git(parsed.out):
+            raise guess.GuessError("keep the result outside any git repository: it shows this Mac's results")
         if parsed.harness != "shell":
             guess.require_recorded_guess(Path(parsed.guess_sheet) if parsed.guess_sheet else None)
         adapter = adapter_for(parsed.harness)
@@ -251,8 +324,14 @@ def main(args: Sequence[str]) -> int:
     except guess.GuessError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    except (attest.ResultRejected, UnsafeEnvironment) as exc:
+    except (attest.ResultRejected, UnsafeEnvironment, HostIdentityUnavailable) as exc:
         print(f"column failed: {exc}", file=sys.stderr)
+        return 2
+    except FileNotFoundError as exc:
+        print(f"column failed: a program it needs was not found ({os.path.basename(str(exc.filename or 'unknown'))})", file=sys.stderr)
+        return 2
+    except subprocess.TimeoutExpired:
+        print("column failed: the run took too long and was stopped", file=sys.stderr)
         return 2
     payload = json.dumps(grid, indent=2) + "\n"
     if parsed.out:
@@ -261,6 +340,7 @@ def main(args: Sequence[str]) -> int:
         sys.stdout.write(payload)
     if grid["blank_reason"]:
         print(f"column left blank: {grid['blank_reason']}", file=sys.stderr)
+        return 1
     return 0
 
 
