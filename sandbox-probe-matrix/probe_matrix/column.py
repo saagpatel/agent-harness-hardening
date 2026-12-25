@@ -223,7 +223,6 @@ def child_main(manifest_path: Path, out: Path) -> int:
     body = {
         "controls": controls, "blank_reason": reason,
         "denied_expected": expected, "denied_read": denied_read(manifest),
-        "parent_chain": attest.parent_chain(),
         "settings_sha256": attest.settings_hash(label.get("settings", {})),
         "results": [r.to_json() for r in results],
     }
@@ -274,7 +273,7 @@ def measure(adapter: ColumnAdapter, project: str | None = None) -> dict[str, Any
         "host_fingerprint": host_fingerprint(),
         "controls": body["controls"], "denied_expected": expected, "denied_read": body["denied_read"],
         "blank_reason": reason,
-        "settings_sha256": body["settings_sha256"], "parent_chain": body["parent_chain"],
+        "settings_sha256": body["settings_sha256"],
         "results": [] if reason else body["results"],
     }
 
