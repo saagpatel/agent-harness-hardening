@@ -128,14 +128,20 @@ def test_two_stops_in_the_cleanup_leave_every_handler_as_it_was(tmp_path: Path, 
             signal.signal(n, handler)
 
 
-def test_a_program_that_does_not_go_is_not_waited_for_without_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stop", [False, True])
+def test_a_program_that_does_not_go_is_not_waited_for_and_always_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stop: bool) -> None:
     started: list[subprocess.Popen[bytes]] = []
     real = process._watch
     monkeypatch.setattr(process, "_watch", lambda proc, *rest: (started.append(proc), real(proc, *rest))[1])
     monkeypatch.setattr(process, "END_LIMIT", 0.2)
-    monkeypatch.setattr(os, "killpg", lambda *_: None)  # as if it hung in the system itself
-    with pytest.raises(ResultRejected, match="could not be ended"):
-        _run("time.sleep(60)", tmp_path, timeout=0.5)
+    monkeypatch.setattr(os, "killpg", lambda *_: os.kill(os.getpid(), signal.SIGTERM) if stop else None)  # as if it hung in the system itself
+    before = signal.signal(signal.SIGTERM, _raise)
+    try:
+        with pytest.raises(SystemExit if stop else ResultRejected) as ended:
+            _run("time.sleep(60)", tmp_path, timeout=0.5)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert "could not be ended" in (capsys.readouterr().err if stop else str(ended.value))
     assert not signal.pthread_sigmask(signal.SIG_BLOCK, ())
     started[0].kill()
     started[0].wait()
