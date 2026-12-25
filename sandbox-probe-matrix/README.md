@@ -116,15 +116,17 @@ Codex runs the measurement directly under `codex sandbox` with its built-in `:wo
 profile. Claude Code has no such command, so it is asked to run one fixed script, in Manual
 mode with the sandbox on and no way to leave it. A run is thrown out unless the transcript
 shows exactly one tool call, made by the agent itself with the Bash tool, running that script, then exactly
-one result, for that call and without an error, and ends with the one event that says the run ended well. A transcript line that cannot be read is a refusal
-too. So is any exit status other than 0, of either agent, even if a result was written.
+one result, for that call and without an error, and ends with the one event that says the run ended well.
+A transcript line that cannot be read is a refusal too. So is any exit status other than 0, of either agent, even if a result was written. The call may hold a
+command, a description and a time limit, and nothing else, so it cannot ask for the background or to leave the
+sandbox. A result that speaks of the background is refused.
 
 Each agent starts in a session of its own, and its whole process group is ended on every exit. A process that
 leaves this group is not. After a SIGKILL of the launcher the agent itself goes on: end it by hand.
 
 The version in the grid comes from the same program, found once, asked with the same environment in the folder
-of the run, before and after it. If the two answers differ, the run is refused. An answer that is not a plain
-name and number is saved as `unknown`.
+of the run, before and after it. If the two answers differ in anything, the run is refused. An answer that is not
+a plain name and number is saved as `unknown`.
 Codex loads your own `config.toml` here too, so the profile of a run gets a random name that no table there
 can add to. Managed requirements do not apply to it.
 
@@ -142,6 +144,12 @@ that only the expected cell changes. It allows writing to the one empty file the
 run, not to the folder around it. If that file could not be made, nothing is opened and the cell is "not
 tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is
 its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
+
+What these checks do not see: the rules come from what the launcher itself remembers, but the child reads its list of
+files and its script from the folder of the run, so anything that can write there can still fake a column. In the
+transcript only tool calls, their results and the final event are judged. Other events and all text are passed over.
+What a program prints as errors is not read. A program replaced by one that gives the same answer about its version
+is not noticed, nor is a wrapper that starts another program for that question alone.
 
 `page` takes one grid per harness. It refuses a grid from another Mac, a grid that does not
 carry the recorded sheet's hash, a loosened run, and an output file that exists.

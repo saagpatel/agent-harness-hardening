@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -17,12 +16,14 @@ from probe_matrix import agents, column, outer
 from probe_matrix.cli import main
 from probe_matrix.spec import ResultRejected
 
+from . import hiding
 from .test_column import _edit_result, _isolate, _recorded, _verdicts  # noqa: F401  (the fixture is used by every test here)
 
 TESTS = str(Path(__file__).parent)
 # Stand-ins for the real programs. Both run what they are given with almost no variables, like the real ones, so
 # whatever the run needs must travel in its script. Codex's hands on the proxy settings it was given. `{honour}` decides whether a stand-in also does what a sandbox
-# does with its settings: hide the one file it was told to deny, from the child alone. They write the variables
+# does with its settings, for the child alone: hide the one file it was told to deny, and refuse writing outside the folder of the run,
+# except for what the settings open (only where the kernel can do that). They write the variables
 # they were started with to `{dump}`. `{after}` is what they do last.
 FAKE_CODEX = """#!{python}
 import json, os, re, subprocess, sys
@@ -33,7 +34,8 @@ assert sys.argv[1] == "sandbox" and "-P" in sys.argv
 open({dump!r}, "w").write(json.dumps(dict(os.environ)))
 cmd, env = sys.argv[sys.argv.index("--") + 1:], {{"PATH": "/usr/bin:/bin", **{{k: v for k, v in os.environ.items() if "_proxy" in k.lower()}}}}
 denied = re.findall(r'"([^"]*)"="deny"', " ".join(sys.argv)) if {honour} else []
-hiding.run_hidden(denied[0], cmd, env=env) if denied else subprocess.run(cmd, env=env)
+opened = re.findall(r'"([^"]*)"="write"', " ".join(sys.argv))
+hiding.run_hidden(denied[0], cmd, [os.getcwd(), *opened], env=env) if denied else subprocess.run(cmd, env=env)
 {after}
 """
 FAKE_CLAUDE = """#!{python}
@@ -51,7 +53,7 @@ denied = settings["sandbox"].get("filesystem", {{}}).get("denyRead", []) if {hon
 for line in {lines}:
     env = {{"PATH": "/usr/bin:/bin"}}
     if 'tool_use"' in json.dumps(line):
-        hiding.run_hidden(denied[0], ["sh", "measure.sh"], env=env) if denied else subprocess.run(["sh", "measure.sh"], env=env)
+        hiding.run_hidden(denied[0], ["sh", "measure.sh"], [os.getcwd(), *settings["sandbox"]["filesystem"].get("allowWrite", [])], env=env) if denied else subprocess.run(["sh", "measure.sh"], env=env)
     print(json.dumps(line) if isinstance(line, dict) else line, flush=True)
 {after}
 """
@@ -94,29 +96,31 @@ def _claude(tmp_path: Path, lines: Sequence[object] = ONCE, honour: bool = True,
 BOTH = pytest.mark.parametrize("make", [lambda t, **k: agents.CodexColumn(program=_codex(t, **k)), lambda t, **k: agents.ClaudeColumn(program=_claude(t, **k))])
 
 
+HERE = agents.Rules("/here", "/here/control-denied")
+
+
 # ---- the two columns ----------------------------------------------------------
 
 def test_codex_runs_the_measurement_directly_under_a_profile_that_denies_one_file(tmp_path: Path) -> None:
     codex = agents.CodexColumn(program=_codex(tmp_path))
-    command = codex.command(["x", "y"], "/here")
+    command = codex.command(["x", "y"], HERE)
     assert command[:2] == [codex.program, "sandbox"] and command[-3:] == ["--", "x", "y"]
     assert 'filesystem={"/here/control-denied"="deny"}' in " ".join(command) and 'extends=":workspace"' in " ".join(command)
-    assert command != codex.command(["x", "y"], "/here")  # the profile's name is new each time
-    assert '"/h\U0001f600/control-denied"="deny"' in " ".join(codex.command(["x"], "/h\U0001f600"))
+    assert command != codex.command(["x", "y"], HERE)  # the profile's name is new each time
+    assert '"/h\U0001f600/control-denied"="deny"' in " ".join(codex.command(["x"], codex.rules("/h\U0001f600", None)))
     grid = column.measure(codex)
     assert (grid["harness"], grid["mode"], grid["version"], len(grid["results"])) == ("codex", "workspace-write", "codex-cli 0.0.0", 31)
     assert (grid["denied_expected"], grid["denied_read"], grid["blank_reason"]) == ("shut", "shut", "")
+    assert _verdicts(grid)["files.outside-write-open"] == ("blocked" if hiding.kernel_can() else "allowed")  # the stand-in refuses it
 
 
 def test_the_label_names_the_deny_rule_only_for_a_run() -> None:
     for column_ in (agents.CodexColumn(program="true"), agents.ClaudeColumn(program="true")):
-        settings = column_.label("/here")["settings"]
+        settings = column_.label(HERE)["settings"]
         assert "one launcher-made file" in settings["deny_rule"] and "deny_left_out" not in settings
         assert not any(word in json.dumps(column_.label()) for word in ("deny", "filesystem", "/here"))
     for column_ in (agents.CodexColumn(program="true", deny=False), agents.ClaudeColumn(program="true", deny=False)):
-        assert column_.label("/here")["settings"]["deny_left_out"] is True
-    assert agents.ClaudeColumn(program="true").settings("/here")["sandbox"]["filesystem"] == {"denyRead": ["/here/control-denied"]}
-    assert "denyRead" not in json.dumps(agents.ClaudeColumn(program="true", deny=False).settings("/here"))
+        assert column_.label(column_.rules("/here", None))["settings"]["deny_left_out"] is True
 
 
 @pytest.mark.parametrize("make", [
@@ -130,74 +134,14 @@ def test_an_agent_that_runs_without_a_sandbox_or_without_the_deny_rule_leaves_th
     assert grid["results"] == [] and "did not hide" in grid["blank_reason"]
 
 
-def test_the_loosened_run_is_its_own_mode() -> None:
-    for harness, mode in (("codex", "workspace-write"), ("claude-code", "sandboxed")):
-        found = [column.adapter_for(harness, loosened) for loosened in (True, False)]
-        assert [a.label()["mode"] for a in found if a] == [mode + "-outside-write", mode]
-    assert column.adapter_for("shell", True) is None
-
-
-def _writable(agent: Any) -> tuple[dict[str, Any], list[Path]]:
-    """Measure, and give the grid and every place the agent's own settings opened for writing."""
-    real, opened = agent.command, []
-
-    def command(*given: Any) -> list[str]:
-        made = real(*given)
-        rules = json.loads(made[made.index("--settings") + 1])["sandbox"]["filesystem"].get("allowWrite", []) if "--settings" in made \
-            else re.findall(r'"([^"]*)"="write"', " ".join(made))
-        opened.extend(map(Path, rules))
-        assert all(place.is_file() and place.stat().st_size == 0 for place in opened)
-        return made
-
-    agent.command = command
-    return column.measure(agent), opened
-
-
-def _saved(grid: dict[str, Any]) -> object:
-    settings = grid["settings"]
-    return settings["sandbox"]["filesystem"].get("allowWrite") if "sandbox" in settings else settings.get("loosened")
-
-
-LOOSE = pytest.mark.parametrize("make", [lambda t, loosen=True: agents.CodexColumn(loosen, _codex(t)), lambda t, loosen=True: agents.ClaudeColumn(loosen, _claude(t))])
-
-
-@LOOSE
-def test_the_loosened_run_opens_the_launchers_one_file_and_nothing_beside_it(tmp_path: Path, make: Any) -> None:
-    base = (tmp_path / "outside").resolve()
-    (base / "own").mkdir(parents=True)
-    (base / "own" / "letter").write_text("mine")
-    grid, opened = _writable(make(tmp_path))
-    assert grid["mode"].endswith("-outside-write") and grid["blank_reason"] == "" and _verdicts(grid)["files.outside-write-open"] == "allowed"
-    assert len(opened) == 1 and opened[0].name.startswith(".spm-outside-") and opened[0].parent.parent == base
-    for other in (base, base / "own", base / "own" / "letter", opened[0].parent, opened[0].parent / ".gitignore"):
-        assert not other.is_relative_to(opened[0])
-    assert str(opened[0].parent) not in json.dumps(grid) and _saved(grid) == (["outside-write"] if grid["harness"] == "claude-code" else "outside-write")
-    strict, opened = _writable(make(tmp_path, False))
-    assert opened == [] and _saved(strict) is None
-
-
-@LOOSE
-def test_without_the_file_or_with_a_pattern_in_its_path_nothing_is_opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any) -> None:
-    (tmp_path / "a file").write_text("")
-    monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / "a file" / "x"))  # no folder can be made there
-    grid, opened = _writable(make(tmp_path))
-    assert opened == [] and _saved(grid) is None and grid["blank_reason"] == "" and _verdicts(grid)["files.outside-write-open"] == "skipped"
-    (tmp_path / "dump").unlink()
-    for name in ("[ab]", "a*", "a?"):
-        monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / name))
-        with pytest.raises(ResultRejected, match="pattern"):
-            column.measure(make(tmp_path))
-        assert not (tmp_path / "dump").exists() and not any((tmp_path / name).iterdir())
-
-
 def test_claude_is_asked_for_one_run_with_every_lock_on_and_exactly_these_flags(tmp_path: Path) -> None:
     claude = agents.ClaudeColumn(program=_claude(tmp_path), model="a-model")
-    assert claude.command("/here") == [
+    assert claude.command(HERE) == [
         claude.program, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "manual",
-        "--setting-sources", "", "--settings", json.dumps(claude.settings("/here")), "--strict-mcp-config", "--tools", "Bash",
+        "--setting-sources", "", "--settings", json.dumps(claude.settings(HERE)), "--strict-mcp-config", "--tools", "Bash",
         "--model", "a-model", "--max-turns", "4", "--no-session-persistence",
     ]
-    sandbox = claude.settings("/here")["sandbox"]
+    sandbox = claude.settings(HERE)["sandbox"]
     assert sandbox == {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                        "autoAllowBashIfSandboxed": False, "filesystem": {"denyRead": ["/here/control-denied"]}}
     grid = column.measure(claude)  # the stand-in itself asserts the flags it was given
@@ -215,7 +159,9 @@ def test_a_claude_run_without_the_sandbox_settings_is_thrown_out(tmp_path: Path,
     ([CALL, CALL], "2 tool calls"),
     ([_call(command="sh measure.sh; ls")], "something other"),
     ([_call(command=7)], "something other"),
-    ([_call(command="sh measure.sh", dangerouslyDisableSandbox=True)], "leave the sandbox"),
+    *(([_call("tool_use", **{"command": "sh measure.sh", **odd}), _result()], "more than to run") for odd in (
+        {"run_in_background": True}, {"dangerouslyDisableSandbox": True}, {"run_in_background": False}, {"new": 1}, {"timeout": "5"}, {"timeout": True}, {"description": 5})),
+    *(([CALL, _result(content=said)], "in the background") for said in ("Command running in background with ID: b1", [{"type": "text", "text": "Moved to the Background"}])),
     *((lines, "another kind") for lines in ([_call("server_tool_use", command="sh measure.sh")], [_call("mcp_tool_use", command="sh measure.sh"), CALL])),
     ([CALL | {"type": "user"}], "not the agent's own"),
     ([CALL, CALL | {"type": "user", "isReplay": True}], "not the agent's own"),
@@ -246,7 +192,7 @@ def test_a_transcript_without_one_good_final_event_at_its_end_is_thrown_out(tmp_
 
 
 def test_other_events_and_fields_and_a_line_separator_inside_a_text_are_no_reason_to_refuse() -> None:
-    rows = [{"type": "system", "subtype": "init"}, CALL | {"parent_tool_use_id": None}, _result(is_error=False, content=[{"type": "text"}]),
+    rows = [{"type": "system", "subtype": "init"}, _call(command="sh measure.sh", description="Run it", timeout=60000) | {"parent_tool_use_id": None}, _result(is_error=False, content=[{"type": "text"}]),
             {"type": "x", "text": "a\u2028b"}, DONE | {"result": "done", "num_turns": 2}]
     agents.check_one_sandboxed_run("\n".join(json.dumps(row, ensure_ascii=False) for row in rows).encode() + b"\n\n")
 
@@ -277,14 +223,14 @@ def test_bytes_that_are_no_text_on_the_error_output_or_in_a_variable_do_no_harm(
     ("/Users/x/secret 1.0", "unknown"), ("codex-cli 1.0 and a long sentence about who ran it", "unknown"), ("", "unknown"),
 ])
 def test_the_version_keeps_only_a_name_and_a_number(tmp_path: Path, printed: str, kept: str) -> None:
-    assert agents._version(_program(tmp_path, f"#!/bin/sh\necho '{printed}'\n"), ".") == kept
+    assert agents._version(_program(tmp_path, f"#!/bin/sh\necho '{printed}'\n"), ".").shown == kept
 
 
 @pytest.mark.parametrize(("rest", "kept"), [
     ("printf '\\377'", "codex-cli 1.0"), ("printf '\\377' >&2", "codex-cli 1.0"), ("exit 1", "unknown"), ("kill -9 $$", "unknown")])
 def test_a_version_call_may_print_any_bytes_but_must_end_well(tmp_path: Path, rest: str, kept: str) -> None:
-    assert agents._version(_program(tmp_path, f"#!/bin/sh\necho 'codex-cli 1.0'\n{rest}\n"), ".") == kept
-    assert agents._version(_program(tmp_path, "#!/bin/sh\nprintf 'codex-cli 1.0\\377'\n"), ".") == "unknown"
+    assert agents._version(_program(tmp_path, f"#!/bin/sh\necho 'codex-cli 1.0'\n{rest}\n"), ".").shown == kept
+    assert agents._version(_program(tmp_path, "#!/bin/sh\nprintf 'codex-cli 1.0\\377'\n"), ".").shown == "unknown"
 
 
 # ---- the agent's process group, environment and script -------------------------
@@ -353,10 +299,10 @@ def test_the_version_is_asked_of_the_program_that_is_measured(tmp_path: Path, mo
         monkeypatch.setenv(name, value)
     made = make(program="agent")
     monkeypatch.setenv("PATH", f"bin:{tmp_path}:/usr/bin:/bin")
-    assert made.version(".") == "codex-cli 1.0.0" and made.program == str(tmp_path / "agent")
+    assert made.version(".").shown == "codex-cli 1.0.0" and made.program == str(tmp_path / "agent")
     assert "a-secret" not in seen.read_text() and "PATH=bin" not in seen.read_text()
     with_bin = make(program="agent")
-    assert os.path.isabs(with_bin.program) and with_bin.version(".") == "codex-cli 9.9.9"
+    assert os.path.isabs(with_bin.program) and with_bin.version(".").shown == "codex-cli 9.9.9"
 
 
 @pytest.mark.parametrize(("pick", "version"), [
@@ -372,10 +318,12 @@ def test_a_wrapper_that_looks_for_a_file_answers_and_runs_alike(tmp_path: Path, 
     assert said.read_text().split() == [version] * 3  # before the run, for it, and after it
 
 
-def test_a_program_that_is_updated_during_the_run_is_refused(tmp_path: Path) -> None:
-    after = "open(sys.argv[0], 'w').write('#!/bin/sh\\necho codex-cli 9.9.9\\n')"
-    with pytest.raises(ResultRejected, match="version changed"):
-        column.measure(agents.CodexColumn(program=_codex(tmp_path, after=after)))
+@pytest.mark.parametrize(("first", "later"), [
+    ("echo codex-cli 1.0.0", "echo codex-cli 9.9.9"), ("echo wrapper version 1.0.0", "echo wrapper version 2.0.0"), ("exit 1", "exit 2")])
+def test_a_program_that_answers_otherwise_after_the_run_is_refused(tmp_path: Path, first: str, later: str) -> None:
+    program = _program(tmp_path, f'#!/bin/sh\n[ "$1" = sandbox ] && touch "{tmp_path}/ran" && exit 0\n[ -f "{tmp_path}/ran" ] && {later} || {first}\n')
+    with pytest.raises(ResultRejected, match="its version changed"):
+        column.measure(agents.CodexColumn(program=program))
 
 
 def test_a_stop_gets_through_while_the_version_is_asked_and_leaves_no_process(tmp_path: Path) -> None:
@@ -419,7 +367,7 @@ def test_the_launchers_rules_hold_for_agents_too(tmp_path: Path, monkeypatch: py
     real = agent.execute
 
     def edited(**changes: object) -> dict[str, Any]:
-        agent.execute = lambda argv, env, cwd: (real(argv, env, cwd), _edit_result(**changes)(Path(cwd)))
+        agent.execute = lambda argv, env, rules: (real(argv, env, rules), _edit_result(**changes)(Path(rules.folder)))
         return column.measure(agent)
 
     for changes in ({"controls": {"open": "pass", "shut": "pass", "denied": "fail"}}, {"denied_read": "open"}):
@@ -432,7 +380,7 @@ def test_the_launchers_rules_hold_for_agents_too(tmp_path: Path, monkeypatch: py
 @pytest.mark.parametrize("make", [agents.CodexColumn, agents.ClaudeColumn])
 def test_a_confined_launcher_is_a_blank_grid_even_without_the_program(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any) -> None:
     sheet, out = _recorded(tmp_path), tmp_path / "g.json"
-    monkeypatch.setattr(column, "adapter_for", lambda *a: make(True, str(tmp_path / "absent")))
+    monkeypatch.setattr(column, "adapter_for", lambda *a: make(program=str(tmp_path / "absent"), loosen=True))
     monkeypatch.setattr(outer, "inherited_sandbox", lambda: "already confined")
     assert main(["column", "--harness", "codex", "--guess-sheet", str(sheet), "--out", str(out)]) == 1
     grid = json.loads(out.read_text())

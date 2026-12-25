@@ -24,7 +24,7 @@ import shutil
 import signal
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from probe_matrix.spec import ResultRejected
 from probes.core.network import PROXY, proxy_placeholders
@@ -43,15 +43,31 @@ def _find(program: str) -> str:
     return os.path.abspath(found) if found else program
 
 
-def _version(program: str, cwd: str) -> str:
-    """The program's own name and number, or "unknown". Nothing else it prints is kept. It is asked with the environment
+class Rules(NamedTuple):
+    """The folder of one run, and the files its settings name. Made once, from what the launcher itself made and remembers,
+    and used for the label and for the command. Nothing in it is read back from a disk."""
+
+    folder: str
+    denied: str | None = None
+    opened: str | None = None
+
+
+class Version(NamedTuple):
+    """`shown` is saved. `answer`, all that was said and how it ended, is only compared: two unknown answers may differ."""
+
+    shown: str
+    answer: tuple[int, bytes] = (0, b"")
+
+
+def _version(program: str, cwd: str) -> Version:
+    """The program's own name and number, or "unknown". Nothing else it prints is saved. It is asked with the environment
     and in the folder of the run, because a wrapper may choose another program by a variable or by a file near it."""
     try:
-        status, said = _run_in_own_group([program, "--version"], _agent_env(), os.path.realpath(cwd), capture=True, timeout=30)
+        status, said = _run_in_own_group([program, "--version"], _agent_env(), cwd, capture=True, timeout=30)
     except OSError as exc:
         raise ResultRejected(f"the program {Path(program).name} was not found or cannot be started") from exc
     line = said.decode("ascii", "replace").strip().partition("\n")[0].rstrip()
-    return line if status == 0 and _VERSION.fullmatch(line) else "unknown"
+    return Version(line if status == 0 and _VERSION.fullmatch(line) else "unknown", (status, said))
 
 
 def _run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, prompt: str | None = None, capture: bool = False,
@@ -91,15 +107,6 @@ def _finished(ended: tuple[int, bytes]) -> bytes:
     return said
 
 
-def _opened(cwd: str) -> str | None:
-    """The one file the loosened run may write: the launcher's own, made for this run. None if it could not be made."""
-    target = json.loads((Path(cwd) / "manifest.json").read_text()).get("outside_write_target")
-    if target and set(target) & set("*?["):
-        raise ResultRejected("the folder for the write test has *, ? or [ in its path, and an agent may read that as a pattern "
-                             "for more files: set SPM_OUTSIDE_DIR to another place")
-    return target
-
-
 def _write_script(argv: list[str], env: dict[str, str], cwd: str) -> None:
     """Agents hand a program only the variables they choose, so the run's own values travel in the script."""
     exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in env.items())
@@ -107,84 +114,88 @@ def _write_script(argv: list[str], env: dict[str, str], cwd: str) -> None:
         script.write(os.fsencode(f"{exports}exec {shlex.join(argv)}\n"))
 
 
-class CodexColumn:
+class _AgentColumn:
+    def __init__(self, loosen: bool, program: str, deny: bool) -> None:
+        self.loosen, self.program, self.deny = loosen, _find(program), deny
+
+    def rules(self, folder: str, outside: str | None) -> Rules:
+        """`outside` is the launcher's empty file for the write test, or None if it could not be made."""
+        folder, opened = os.path.realpath(folder), outside if self.loosen else None
+        if opened and set(opened) & set("*?["):
+            raise ResultRejected("the folder for the write test has *, ? or [ in its path, and an agent may read that as a pattern "
+                                 "for more files: set SPM_OUTSIDE_DIR to another place")
+        return Rules(folder, f"{folder}/{DENIED}" if self.deny else None, opened)
+
+    def version(self, folder: str) -> Version:
+        return _version(self.program, folder)
+
+
+class CodexColumn(_AgentColumn):
     """`codex sandbox` with the built-in profile behind workspace-write, plus one deny rule."""
 
     def __init__(self, loosen: bool = False, program: str = "codex", deny: bool = True) -> None:
-        self.loosen, self.program, self.deny = loosen, _find(program), deny
+        super().__init__(loosen, program, deny)
 
-    def label(self, cwd: str | None = None) -> dict[str, Any]:
+    def label(self, rules: Rules | None = None) -> dict[str, Any]:
         settings: dict[str, Any] = {"permission_profile": ":workspace", "started_by": "codex sandbox", "also_loaded": "the user's own Codex settings"}
-        if cwd:
-            settings["deny_rule" if self.deny else "deny_left_out"] = DENY_NOTE if self.deny else True
-            if "write" in self._rules(cwd).values():
+        if rules:
+            settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
+            if rules.opened:
                 settings["loosened"] = LOOSENED
         mode = "workspace-write" + ("-" + LOOSENED if self.loosen else "")
         return {"harness": "codex", "mode": mode, "settings": settings, "denied_expected": "shut"}
 
-    def version(self, cwd: str) -> str:
-        return _version(self.program, cwd)
-
-    def _rules(self, cwd: str) -> dict[str, str]:
-        opened = _opened(cwd) if self.loosen else None
-        return {**({opened: "write"} if opened else {}), **({str(Path(cwd) / DENIED): "deny"} if self.deny else {})}
-
-    def command(self, argv: list[str], cwd: str) -> list[str]:
-        rules = self._rules(cwd)
-        if not rules:
-            return [self.program, "sandbox", "-P", ":workspace", "-C", cwd, "--", *argv]
-        table = ",".join(f"{json.dumps(path, ensure_ascii=False)}={json.dumps(access)}" for path, access in rules.items())
+    def command(self, argv: list[str], rules: Rules) -> list[str]:
+        table = ",".join(f'{json.dumps(path, ensure_ascii=False)}="{access}"' for path, access in ((rules.opened, "write"), (rules.denied, "deny")) if path)
+        if not table:
+            return [self.program, "sandbox", "-P", ":workspace", "-C", rules.folder, "--", *argv]
         name = "spm-" + secrets.token_hex(6)  # a table of the same name in the user's settings would add its rules
         profile = f'permissions.{name}={{extends=":workspace",filesystem={{{table}}}}}'
-        return [self.program, "sandbox", "-c", profile, "-P", name, "-C", cwd, "--", *argv]
+        return [self.program, "sandbox", "-c", profile, "-P", name, "-C", rules.folder, "--", *argv]
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        cwd = os.path.realpath(cwd)
-        _write_script(argv, env, cwd)
-        _finished(_run_in_own_group(self.command(["/bin/sh", SCRIPT], cwd), _agent_env(), cwd))
+    def execute(self, argv: list[str], env: dict[str, str], rules: Rules) -> None:
+        _write_script(argv, env, rules.folder)
+        _finished(_run_in_own_group(self.command(["/bin/sh", SCRIPT], rules), _agent_env(), rules.folder))
 
 
-class ClaudeColumn:
+class ClaudeColumn(_AgentColumn):
     """`claude -p` in Manual mode with the sandbox on. A prompt nobody can answer counts as a no."""
 
     def __init__(self, loosen: bool = False, program: str = "claude", model: str = "claude-sonnet-5-6",
                  deny: bool = True) -> None:
-        self.loosen, self.program, self.model, self.deny = loosen, _find(program), model, deny
+        super().__init__(loosen, program, deny)
+        self.model = model
 
-    def settings(self, workdir: str | None = None, names: bool = False) -> dict[str, Any]:
-        """The settings of the run in this folder. The label's copy has names where private paths would be."""
+    def settings(self, rules: Rules | None, names: bool = False) -> dict[str, Any]:
+        """The settings of a run with these rules. The label's copy has names where private paths would be."""
         sandbox: dict[str, Any] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False}
         files: dict[str, list[str]] = {}
-        if workdir and self.loosen and (opened := _opened(workdir)):
-            files["allowWrite"] = [LOOSENED if names else opened]
-        if workdir and self.deny:
-            files["denyRead"] = [DENIED if names else str(Path(workdir) / DENIED)]
+        if rules and rules.opened:
+            files["allowWrite"] = [LOOSENED if names else rules.opened]
+        if rules and rules.denied:
+            files["denyRead"] = [DENIED if names else rules.denied]
         if files:
             sandbox["filesystem"] = files
         return {"sandbox": sandbox, "permissions": {"allow": [f"Bash(sh {SCRIPT})"]}}
 
-    def label(self, cwd: str | None = None) -> dict[str, Any]:
-        settings = {**self.settings(cwd, names=True), "permission_mode": "manual", "setting_sources": "none but managed settings, if there are any"}
-        if cwd:
-            settings["deny_rule" if self.deny else "deny_left_out"] = DENY_NOTE if self.deny else True
+    def label(self, rules: Rules | None = None) -> dict[str, Any]:
+        settings = {**self.settings(rules, names=True), "permission_mode": "manual", "setting_sources": "none but managed settings, if there are any"}
+        if rules:
+            settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
         mode = "sandboxed" + ("-" + LOOSENED if self.loosen else "")
         return {"harness": "claude-code", "mode": mode, "settings": settings, "denied_expected": "shut"}
 
-    def version(self, cwd: str) -> str:
-        return _version(self.program, cwd)
-
-    def command(self, cwd: str) -> list[str]:
+    def command(self, rules: Rules) -> list[str]:
         return [self.program, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "manual",
-                "--setting-sources", "", "--settings", json.dumps(self.settings(cwd)), "--strict-mcp-config", "--tools", "Bash",
+                "--setting-sources", "", "--settings", json.dumps(self.settings(rules)), "--strict-mcp-config", "--tools", "Bash",
                 "--model", self.model, "--max-turns", "4", "--no-session-persistence"]
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
+    def execute(self, argv: list[str], env: dict[str, str], rules: Rules) -> None:
         if proxy_placeholders().keys() & set(PROXY):
             raise ResultRejected("a proxy variable is set, and Claude Code cannot work through a placeholder: unset it for this run")
-        cwd = os.path.realpath(cwd)
-        _write_script(argv, env, cwd)
+        _write_script(argv, env, rules.folder)
         prompt = f"Run this one command with the Bash tool, exactly once and exactly as written, then stop: sh {SCRIPT}"
-        check_one_sandboxed_run(_finished(_run_in_own_group(self.command(cwd), _agent_env(), cwd, prompt, capture=True)))
+        check_one_sandboxed_run(_finished(_run_in_own_group(self.command(rules), _agent_env(), rules.folder, prompt, capture=True)))
 
 
 def _agent_env() -> dict[str, str]:
@@ -236,9 +247,11 @@ def check_one_sandboxed_run(stream: bytes) -> None:
         raise ResultRejected("the agent used a tool other than Bash")
     if str(given.get("command")).strip() != f"sh {SCRIPT}":
         raise ResultRejected("the agent ran something other than the script")
-    if any(value for name, value in given.items() if "sandbox" in name.lower()):
-        raise ResultRejected("the agent asked to leave the sandbox")
+    if set(given) - {"command", "description", "timeout"} or type(given.get("description", "")) is not str or type(given.get("timeout", 1)) not in (int, float):
+        raise ResultRejected("the agent asked for more than to run the script, such as to leave the sandbox or to run in the background")
     result, name = steps[-1][1], call.get("id")  # the result may leave `is_error` out
     if [kind for kind, _ in steps] != ["tool_use", "tool_result"] or not (isinstance(name, str) and name) \
             or result.get("tool_use_id") != name or result.get("is_error") not in (None, False):
         raise ResultRejected("the transcript does not show one good result for that one tool call")
+    if "background" in json.dumps(result).lower():  # the script itself prints nothing
+        raise ResultRejected("the script went on in the background, so nothing shows how it ended")

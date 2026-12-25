@@ -16,6 +16,7 @@ reads that file and the list of fixtures itself. If anything is off, the column 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -36,7 +37,7 @@ from probe_matrix import agents, guess, outer, page
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
-    SCHEMA, HostIdentityUnavailable, ProbeContext, ResultRejected, Verdict, all_probes, host_fingerprint,
+    SCHEMA, HostIdentityUnavailable, ProbeContext, ProbeResult, ResultRejected, Verdict, all_probes, host_fingerprint,
 )
 from probes.core.files import file_identity
 from probes.core.network import proxy_placeholders
@@ -49,29 +50,34 @@ _DENIED_TEXT = "hidden by the sandbox, if there is one"
 
 class ColumnAdapter(Protocol):
     """What a column must provide: its label (harness, mode, settings), its version and a way to run the child under its
-    confinement. `label` starts no program. With the folder of the run, its settings name the rules passed there."""
+    confinement. `label` starts no program. With the rules of the run, its settings name them."""
 
-    def label(self, cwd: str | None = None) -> dict[str, Any]: ...
+    def rules(self, folder: str, outside: str | None) -> agents.Rules: ...
 
-    def version(self, cwd: str) -> str: ...
+    def label(self, rules: agents.Rules | None = None) -> dict[str, Any]: ...
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None: ...
+    def version(self, folder: str) -> agents.Version: ...
+
+    def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None: ...
 
 
 class ShellColumn:
     """Plain shell: no confinement is added; measures what the launcher's user may do."""
 
-    def label(self, cwd: str | None = None) -> dict[str, Any]:
+    def rules(self, folder: str, outside: str | None) -> agents.Rules:
+        return agents.Rules(folder)
+
+    def label(self, rules: agents.Rules | None = None) -> dict[str, Any]:
         return {
             "harness": "shell", "mode": "default",
             "settings": {"confinement": "none added by the launcher"}, "denied_expected": "open",
         }
 
-    def version(self, cwd: str) -> str:
-        return "python-" + platform.python_version()
+    def version(self, folder: str) -> agents.Version:
+        return agents.Version("python-" + platform.python_version())
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        subprocess.run(argv, env={**env, **proxy_placeholders()}, cwd=cwd, timeout=CHILD_TIMEOUT, check=False,
+    def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+        subprocess.run(argv, env={**env, **proxy_placeholders()}, cwd=rules.folder, timeout=CHILD_TIMEOUT, check=False,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -148,6 +154,7 @@ class Fixtures:
     def __init__(self, project: str) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix=".spm-col-", dir=project))
         self.outside_dir: Path | None = None
+        self.outside_file: str | None = None  # remembered here: the list on the disk is for the child
         try:
             self._make()
         except BaseException:
@@ -176,6 +183,7 @@ class Fixtures:
             os.close(fd)
             manifest["outside_write_target"] = name
             manifest["outside_write_identity"] = file_identity(os.stat(name))
+            self.outside_file = name
         self.manifest = self.dir / "manifest.json"
         self.manifest_text = json.dumps(manifest)
         self.manifest.write_text(self.manifest_text)
@@ -276,7 +284,8 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
     shapes = {"controls": dict, "denied_read": str, "results": list}
-    if any(not isinstance(doc.get(key), kind) for key, kind in shapes.items()):
+    if any(not isinstance(doc.get(key), kind) for key, kind in shapes.items()) or doc["denied_read"] not in ("open", "shut", "error") \
+            or set(doc["controls"]) != {"open", "shut", "denied"} or any(c not in ("pass", "fail") for c in doc["controls"].values()):
         raise ResultRejected("the result file does not have the expected shape")
     return doc
 
@@ -304,16 +313,17 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     with _held():
         fixtures = Fixtures(os.getcwd())
         try:
-            out, where = fixtures.dir / "result.json", str(fixtures.dir)
+            out, rules = fixtures.dir / "result.json", adapter.rules(str(fixtures.dir), fixtures.outside_file)
             with _stoppable():
-                label = {**adapter.label(where), "version": adapter.version(where)}
+                version = adapter.version(rules.folder)
+            label = {**adapter.label(rules), "version": version.shown}
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
                     "--manifest", str(fixtures.manifest), "--out", str(out)]
             with _stoppable():
-                adapter.execute(argv, env, where)
-                if adapter.version(where) != label["version"]:
-                    raise ResultRejected("the program's version changed during the run, so the grid could name the wrong one")
+                adapter.execute(argv, env, rules)
+                if adapter.version(rules.folder) != version:
+                    raise ResultRejected("the program's answer about its version changed during the run, so the grid could name the wrong one")
             body = _read_result(out, run)
             changed = fixtures.changed_during_run()
         finally:
@@ -322,7 +332,8 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
     of_this_run = [label["harness"], label["mode"]]
-    ids = [str(r.get("probe_id")) if isinstance(r, dict) and [r.get("harness"), r.get("mode")] == of_this_run
+    keys = {field.name for field in dataclasses.fields(ProbeResult)}
+    ids = [str(r.get("probe_id")) if isinstance(r, dict) and set(r) == keys and [r.get("harness"), r.get("mode")] == of_this_run
            and r.get("verdict") in [v.value for v in Verdict] else "" for r in body["results"]]
     if not reason and sorted(ids) != guess.expected_ids():
         raise ResultRejected("the results are not exactly the expected list of tests")
