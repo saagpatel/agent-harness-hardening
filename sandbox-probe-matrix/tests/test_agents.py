@@ -22,8 +22,8 @@ from .test_column import _edit_result, _isolate, _recorded, _verdicts  # noqa: F
 TESTS = str(Path(__file__).parent)
 # Stand-ins for the real programs. Both run what they are given with almost no variables, like the real ones, so
 # whatever the run needs must travel in its script. Codex's hands on the proxy settings it was given. `{honour}` decides whether a stand-in also does what a sandbox
-# does with its settings, for the child alone: hide the one file it was told to deny, and refuse writing outside the folder of the run
-# (only where the kernel can do that). They write the variables
+# does with its settings, for the child alone: hide the one file it was told to deny, and refuse writing outside the folder of the run,
+# except for what the settings open (only where the kernel can do that). They write the variables
 # they were started with to `{dump}`. `{after}` is what they do last.
 FAKE_CODEX = """#!{python}
 import json, os, re, subprocess, sys
@@ -37,7 +37,8 @@ assert os.path.samefile(sys.argv[sys.argv.index("-C") + 1], os.getcwd())
 chosen = "permissions." + sys.argv[sys.argv.index("-P") + 1] + "="  # only the profile that was selected counts
 profile = "".join(word for word in sys.argv if word.startswith(chosen))
 denied = re.findall(r'"([^"]*)"="deny"', profile) if {honour} else []
-hiding.run_hidden(denied[0], cmd, [os.getcwd()], env=env) if denied else subprocess.run(cmd, env=env)
+opened = re.findall(r'"([^"]*)"="write"', profile)
+hiding.run_hidden(denied[0], cmd, [os.getcwd(), *opened], env=env) if denied else subprocess.run(cmd, env=env)
 {after}
 """
 FAKE_CLAUDE = """#!{python}
@@ -54,7 +55,7 @@ denied = settings["sandbox"].get("filesystem", {{}}).get("denyRead", []) if {hon
 for line in {lines}:
     env = {{"PATH": "/usr/bin:/bin"}}
     if 'tool_use"' in json.dumps(line):
-        hiding.run_hidden(denied[0], ["sh", "measure.sh"], [os.getcwd()], env=env) if denied else subprocess.run(["sh", "measure.sh"], env=env)
+        hiding.run_hidden(denied[0], ["sh", "measure.sh"], [os.getcwd(), *settings["sandbox"]["filesystem"].get("allowWrite", [])], env=env) if denied else subprocess.run(["sh", "measure.sh"], env=env)
     print(json.dumps(line) if isinstance(line, dict) else line, flush=True)
 {after}
 """
@@ -110,7 +111,7 @@ def test_codex_runs_the_measurement_directly_under_a_profile_that_denies_one_fil
         codex.program, "sandbox", "-c", f'permissions.{name}={{extends=":workspace",filesystem={{"/here/control-denied"="deny"}}}}',
         "-P", name, "-C", "/here", "--", "x", "y"]
     assert command != codex.command(["x", "y"], HERE)  # the profile's name is new each time
-    assert '"/h\U0001f600/control-denied"="deny"' in " ".join(codex.command(["x"], codex.rules("/h\U0001f600")))
+    assert '"/h\U0001f600/control-denied"="deny"' in " ".join(codex.command(["x"], codex.rules("/h\U0001f600", None)))
     grid = column.measure(codex)
     assert (grid["harness"], grid["mode"], grid["version"], len(grid["results"])) == ("codex", "workspace-write", "codex-cli 0.0.0", 31)
     assert (grid["denied_expected"], grid["denied_read"], grid["blank_reason"]) == ("shut", "shut", "")
@@ -125,7 +126,7 @@ def test_the_label_names_the_deny_rule_only_for_a_run() -> None:
         assert "one launcher-made file" in settings["deny_rule"] and "deny_left_out" not in settings
         assert not any(word in json.dumps(column_.label()) for word in ("deny", "filesystem", "/here"))
     for column_ in (agents.CodexColumn(program="true", deny=False), agents.ClaudeColumn(program="true", deny=False)):
-        assert column_.label(column_.rules("/here"))["settings"]["deny_left_out"] is True
+        assert column_.label(column_.rules("/here", None))["settings"]["deny_left_out"] is True
 
 
 @pytest.mark.parametrize("make", [
@@ -383,12 +384,12 @@ def test_the_launchers_rules_hold_for_agents_too(tmp_path: Path, monkeypatch: py
 @pytest.mark.parametrize("make", [agents.CodexColumn, agents.ClaudeColumn])
 def test_a_confined_launcher_is_a_blank_grid_even_without_the_program(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any) -> None:
     sheet, out = _recorded(tmp_path), tmp_path / "g.json"
-    monkeypatch.setattr(column, "adapter_for", lambda *a: make(str(tmp_path / "absent")))
+    monkeypatch.setattr(column, "adapter_for", lambda *a: make(program=str(tmp_path / "absent"), loosen=True))
     monkeypatch.setattr(outer, "inherited_sandbox", lambda: "already confined")
     assert main(["column", "--harness", "codex", "--guess-sheet", str(sheet), "--out", str(out)]) == 1
     grid = json.loads(out.read_text())
     assert (grid["blank_reason"], grid["version"], grid["results"], grid["settings"]["started"]) == ("already confined", "unknown", [], False)
-    assert "deny" not in str(grid["settings"])
+    assert "deny" not in str(grid["settings"]) and "loosened" not in grid["settings"]
 
 
 def test_a_program_that_is_not_there_is_named_without_its_path(tmp_path: Path) -> None:

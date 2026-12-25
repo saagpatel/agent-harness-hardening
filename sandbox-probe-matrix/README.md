@@ -155,7 +155,11 @@ column is refused. Unset the variable for the run: the proxy test then shows onl
 Each agent's own settings add exactly one sandbox rule to the column: deny reading the launcher's
 `control-denied` file (Codex: a permissions-profile entry; Claude Code:
 `sandbox.filesystem.denyRead`). The grid's settings name the rules that were passed, and if the agent
-can still read the file, the column stays blank.
+can still read the file, the column stays blank. `--loosen outside-write` adds one more rule on purpose, to show
+that only the expected cell changes. It allows writing to the one empty file the launcher made for this
+run, not to the folder around it. If that file could not be made, nothing is opened, the settings say so (`loosen_left_out`) and the cell is "not
+tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is
+its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.
 
 Many agents may write in the folders for temporary files by their own mode. With `SPM_OUTSIDE_DIR` set to such a place
 the write test says nothing about the sandbox. The settings in the grid say if the folder was set by you.

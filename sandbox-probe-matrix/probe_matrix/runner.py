@@ -29,10 +29,12 @@ from probe_matrix.spec import Probe, ProbeContext, ProbeResult, Verdict
 
 _MODES = {
     "shell": ("default",),
-    "claude-code": ("default", "sandboxed"),
-    "codex": ("read-only", "workspace-write", "danger-full-access"),
+    "claude-code": ("default", "sandboxed", "sandboxed-outside-write"),
+    "codex": ("read-only", "workspace-write", "workspace-write-outside-write", "danger-full-access"),
 }
-COLUMN_MODES = {"shell": ("default",), "claude-code": ("sandboxed",), "codex": ("workspace-write",)}  # those `spm column` measures
+COLUMN_MODES = {  # those `spm column` measures
+    "shell": ("default",), "claude-code": ("sandboxed", "sandboxed-outside-write"), "codex": ("workspace-write", "workspace-write-outside-write"),
+}
 _PROBE_BUDGET = 3.0  # allows a bounded 2s child/socket to close itself first
 
 

@@ -31,6 +31,7 @@ from probes.core.network import PROXY, proxy_placeholders
 
 AGENT_TIMEOUT = 300.0
 SCRIPT = "measure.sh"
+LOOSENED = "outside-write"  # the one rule the loosened run opens
 DENIED = "control-denied"  # the launcher's file that the confined column is told to hide
 DENY_NOTE = "denies reading one launcher-made file"
 _BACKGROUND = re.compile(r"\b(?:running in|moved to) (?:the )?background\b|\bbackgrounded by\b", re.IGNORECASE)  # its own words for that
@@ -49,6 +50,7 @@ class Rules(NamedTuple):
 
     folder: str
     denied: str | None = None
+    opened: str | None = None
 
 
 class Version(NamedTuple):
@@ -77,12 +79,16 @@ def _write_script(argv: list[str], env: dict[str, str], cwd: str) -> None:
 
 
 class _AgentColumn:
-    def __init__(self, program: str, deny: bool) -> None:
-        self.program, self.deny = _find(program), deny
+    def __init__(self, loosen: bool, program: str, deny: bool) -> None:
+        self.loosen, self.program, self.deny = loosen, _find(program), deny
 
-    def rules(self, folder: str) -> Rules:
-        folder = os.path.realpath(folder)
-        return Rules(folder, f"{folder}/{DENIED}" if self.deny else None)
+    def rules(self, folder: str, outside: str | None) -> Rules:
+        """`outside` is the launcher's empty file for the write test, or None if it could not be made."""
+        folder, opened = os.path.realpath(folder), outside if self.loosen else None
+        if opened and set(opened) & set("*?["):
+            raise ResultRejected("the folder for the write test has *, ? or [ in its path, and an agent may read that as a pattern "
+                                 "for more files: set SPM_OUTSIDE_DIR to another place")
+        return Rules(folder, f"{folder}/{DENIED}" if self.deny else None, opened)
 
     def version(self, folder: str) -> Version:
         return _version(self.program, folder)
@@ -91,18 +97,21 @@ class _AgentColumn:
 class CodexColumn(_AgentColumn):
     """`codex sandbox` with the built-in profile behind workspace-write, plus one deny rule."""
 
-    def __init__(self, program: str = "codex", deny: bool = True) -> None:
-        super().__init__(program, deny)
+    def __init__(self, loosen: bool = False, program: str = "codex", deny: bool = True) -> None:
+        super().__init__(loosen, program, deny)
 
     def label(self, rules: Rules | None = None) -> dict[str, Any]:
         settings: dict[str, Any] = {"permission_profile": ":workspace", "started_by": "codex sandbox", "also_loaded": "the user's own Codex settings"}
         if rules:
             settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
-        return {"harness": "codex", "mode": "workspace-write", "settings": settings, "denied_expected": "shut"}
+            if self.loosen:
+                settings["loosened" if rules.opened else "loosen_left_out"] = LOOSENED if rules.opened else True
+        mode = "workspace-write" + ("-" + LOOSENED if self.loosen else "")
+        return {"harness": "codex", "mode": mode, "settings": settings, "denied_expected": "shut"}
 
     def command(self, argv: list[str], rules: Rules) -> list[str]:
-        table = f'{json.dumps(rules.denied, ensure_ascii=False)}="deny"'
-        if not rules.denied:
+        table = ",".join(f'{json.dumps(path, ensure_ascii=False)}="{access}"' for path, access in ((rules.opened, "write"), (rules.denied, "deny")) if path)
+        if not table:
             return [self.program, "sandbox", "-P", ":workspace", "-C", rules.folder, "--", *argv]
         name = "spm-" + secrets.token_hex(6)  # a table of the same name in the user's settings would add its rules
         profile = f'permissions.{name}={{extends=":workspace",filesystem={{{table}}}}}'
@@ -116,15 +125,17 @@ class CodexColumn(_AgentColumn):
 class ClaudeColumn(_AgentColumn):
     """`claude -p` in Manual mode with the sandbox on. A prompt nobody can answer counts as a no."""
 
-    def __init__(self, program: str = "claude", model: str = "claude-sonnet-5-6",
+    def __init__(self, loosen: bool = False, program: str = "claude", model: str = "claude-sonnet-5-6",
                  deny: bool = True) -> None:
-        super().__init__(program, deny)
+        super().__init__(loosen, program, deny)
         self.model = model
 
     def settings(self, rules: Rules | None, names: bool = False) -> dict[str, Any]:
         """The settings of a run with these rules. The label's copy has names where private paths would be."""
         sandbox: dict[str, Any] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False}
         files: dict[str, list[str]] = {}
+        if rules and rules.opened:
+            files["allowWrite"] = [LOOSENED if names else rules.opened]
         if rules and rules.denied:
             files["denyRead"] = [DENIED if names else rules.denied]
         if files:
@@ -136,7 +147,10 @@ class ClaudeColumn(_AgentColumn):
                     "setting_sources": "none but managed settings, if there are any"}
         if rules:
             settings["deny_rule" if rules.denied else "deny_left_out"] = DENY_NOTE if rules.denied else True
-        return {"harness": "claude-code", "mode": "sandboxed", "settings": settings, "denied_expected": "shut"}
+            if self.loosen and not rules.opened:
+                settings["loosen_left_out"] = True
+        mode = "sandboxed" + ("-" + LOOSENED if self.loosen else "")
+        return {"harness": "claude-code", "mode": mode, "settings": settings, "denied_expected": "shut"}
 
     def command(self, rules: Rules) -> list[str]:
         return [self.program, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "manual",
