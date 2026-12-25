@@ -273,7 +273,7 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
     try:
         doc = read_json(path)
     except (OSError, ValueError) as exc:
-        raise ResultRejected("no result file was written") from exc
+        raise ResultRejected("no usable result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
     if set(doc) != {"run", "controls", "denied_read", "results"} or type(doc["results"]) is not list or not controls_are_whole(doc["controls"], doc["denied_read"]):
