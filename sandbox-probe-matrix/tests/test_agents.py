@@ -403,3 +403,10 @@ def test_the_script_is_made_new_and_never_through_a_link(tmp_path: Path) -> None
     (folder / agents.SCRIPT).unlink()
     agents._write_script(["x"], {"A": "b c"}, str(folder))
     assert (folder / agents.SCRIPT).read_text() == "export A='b c'\nexec x\n" and (folder / agents.SCRIPT).stat().st_mode & 0o777 == 0o600
+
+
+def test_the_settings_say_whether_the_outside_folder_was_set_by_the_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert column.measure(column.ShellColumn())["settings"]["outside_folder"] == "set by the user"
+    monkeypatch.delenv("SPM_OUTSIDE_DIR")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert column.measure(column.ShellColumn())["settings"]["outside_folder"] == "the usual one"
