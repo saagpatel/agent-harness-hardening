@@ -42,6 +42,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from probe_matrix import guess
 
         return guess.main(args[1:])
+    if args and args[0] in {"column", "child"}:
+        from probe_matrix import column
+
+        return column.main(args)
     parser = argparse.ArgumentParser(prog="spm")
     parser.add_argument("--dry-run", action="store_true", help="enumerate without probe actions")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -56,6 +60,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                      help="opt in to the Keychain Reach wing (metadata counts only; never values)")
     commands.add_parser("report", help="delegate to optional reporter")
     commands.add_parser("guess", help="blank guess sheet and its hash record")
+    commands.add_parser("column", help="measure one column and write its grid")
     parsed = parser.parse_args(args)
     from probe_matrix.probes import register_all
 
