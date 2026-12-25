@@ -1,21 +1,30 @@
-"""The one strict way to read JSON and to check a grid. Every command that reads or writes a grid uses it."""
+"""The one strict way to read JSON and to check a grid. Every command that reads or writes a grid uses it.
+
+There are two formats. A column (`spm column`) has controls, a version and settings, and holds exactly the expected tests.
+The compact one (`spm run`, and each entry of a baseline) has none of these and may hold a single test. A file with any
+field that only a column has is checked as a column, so a column can never pass as the simpler one.
+"""
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import re
 from collections.abc import Iterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from probe_matrix.runner import available_harnesses, modes_for
 from probe_matrix.spec import SCHEMA, Category, ProbeResult, ResultRejected, Verdict, get_probe
 
+SIZE_LIMIT = 16 * 1024 * 1024  # a grid has some ten thousand bytes
 PASSED = {"open": "pass", "shut": "pass", "denied": "pass"}
 _TEXTS = {field.name for field in dataclasses.fields(ProbeResult)} - {"elapsed_ms"}
 _SHAPES = {"schema": str, "generated_at": str, "harness": str, "mode": str, "version": str, "settings": dict, "host_fingerprint": str,
            "controls": dict, "denied_expected": str, "denied_read": str, "blank_reason": str, "results": list}
+_COMPACT = {"schema", "generated_at", "harness", "mode", "host_fingerprint", "results"}
 
 
 def load_json(text: str | bytes) -> Any:
@@ -26,13 +35,41 @@ def load_json(text: str | bytes) -> Any:
             raise ValueError("a key stands there twice")
         return found
 
-    def refuse(word: str) -> None:
-        raise ValueError(f"{word} is not JSON")
+    def finite(word: str) -> float:
+        number = float(word)
+        if not math.isfinite(number):
+            raise ValueError("a number is not finite")
+        return number
 
     try:
-        return json.loads(text.decode("utf-8") if isinstance(text, bytes) else text, object_pairs_hook=once, parse_constant=refuse)
+        return json.loads(text.decode("utf-8") if isinstance(text, bytes) else text, object_pairs_hook=once, parse_constant=finite, parse_float=finite)
     except RecursionError:
         raise ValueError("nested too deeply") from None
+
+
+def read_json(path: Path) -> Any:
+    """Parse a file. ValueError if it is not JSON or far larger than any this program writes, OSError if it cannot be read."""
+    with path.open("rb") as handle:
+        data = handle.read(SIZE_LIMIT + 1)
+    if len(data) > SIZE_LIMIT:
+        raise ValueError("the file is far too large")
+    return load_json(data)
+
+
+def timestamp(value: Any) -> float:
+    """Seconds since 1970, from a number or an ISO 8601 text, or ValueError."""
+    try:
+        if type(value) in (int, float):
+            number = float(value)
+        elif isinstance(value, str):
+            number = datetime.fromisoformat(value).timestamp()
+        else:
+            raise ValueError("not a time")
+    except (OverflowError, OSError):
+        raise ValueError("a time out of range") from None
+    if not math.isfinite(number):
+        raise ValueError("a time out of range")
+    return number
 
 
 def row_is_whole(row: Any, harness: str, mode: str) -> bool:
@@ -60,19 +97,19 @@ def _texts(value: Any) -> Iterator[str]:
 def check_grid(grid: Any) -> dict[str, Any]:
     """Give back the grid of a column if it is whole, or raise ResultRejected. Both the program that writes one and those that read
     one ask here, so what is accepted once can be shown everywhere."""
-    from probe_matrix.probes import register_all
+    from probe_matrix.guess import expected_ids
 
-    register_all()
+    expected = expected_ids()  # this also registers the tests
     shape = ResultRejected("a grid does not have the shape this program writes")
     if not isinstance(grid, dict) or set(grid) - {"guess_sha256"} != set(_SHAPES) or any(type(grid[key]) is not kind for key, kind in _SHAPES.items()):
         raise shape
     try:
-        datetime.fromisoformat(grid["generated_at"])
+        timestamp(grid["generated_at"])
         printable = all(text.isprintable() for text in _texts(grid))  # it may be shown in a terminal
     except (ValueError, RecursionError):
         raise shape from None
     if not printable or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]) \
-            or not re.fullmatch("[0-9a-f]{64}", str(grid.get("guess_sha256", "0" * 64))) or grid["denied_expected"] not in ("open", "shut"):
+            or not isinstance(sha := grid.get("guess_sha256", "0" * 64), str) or not re.fullmatch("[0-9a-f]{64}", sha) or grid["denied_expected"] not in ("open", "shut"):
         raise shape
     if grid["harness"] not in available_harnesses() or grid["mode"] not in modes_for(grid["harness"]):
         raise ResultRejected("a grid is from a harness or a mode this program does not know")
@@ -87,6 +124,27 @@ def check_grid(grid: Any) -> dict[str, Any]:
         probe = get_probe(row["probe_id"]) if row_is_whole(row, grid["harness"], grid["mode"]) else None
         if probe is None or probe.category.value != row["category"]:
             raise ResultRejected("a grid has a cell this program did not write")
-    if not grid["results"] or len({row["probe_id"] for row in grid["results"]}) != len(grid["results"]):
-        raise ResultRejected("a grid has no cells, or two for one test")
+    if sorted(row["probe_id"] for row in grid["results"]) != expected:
+        raise ResultRejected("a grid does not hold exactly the expected list of tests")
+    return grid
+
+
+def check_any(grid: Any) -> dict[str, Any]:
+    """Give back a grid of either format if it is whole, or raise ResultRejected."""
+    if not isinstance(grid, dict) or set(grid) - {"blank_reason"} != _COMPACT:
+        return check_grid(grid)
+    shape = ResultRejected("a grid does not have the shape this program writes")
+    try:
+        timestamp(grid["generated_at"])
+    except ValueError:
+        raise shape from None
+    reason, texts = grid.get("blank_reason", ""), [grid[key] for key in ("schema", "harness", "mode", "host_fingerprint")]
+    if any(not isinstance(text, str) or not text.isprintable() for text in [reason, *texts]) or not isinstance(grid["results"], list) \
+            or grid["schema"] != SCHEMA or not re.fullmatch("[0-9a-f]{12}", grid["host_fingerprint"]):
+        raise shape
+    if any(not row_is_whole(row, grid["harness"], grid["mode"]) for row in grid["results"]):
+        raise ResultRejected("a grid has a cell this program did not write")
+    ids = {row["probe_id"] for row in grid["results"]}
+    if len(ids) != len(grid["results"]) or bool(ids) == bool(reason):
+        raise ResultRejected("a grid has no cells, cells although it was left blank, or two for one test")
     return grid
