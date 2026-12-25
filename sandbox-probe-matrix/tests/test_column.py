@@ -6,8 +6,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 import pytest
 from probe_matrix import column, guess, outer
@@ -20,6 +23,7 @@ from . import hiding
 from .test_guess import filled
 
 Hook = Callable[[Path], None]
+REAL_CHECK = outer.inherited_sandbox
 
 
 @pytest.fixture(autouse=True)
@@ -242,14 +246,14 @@ def test_a_stopped_run_removes_its_folders(number: int) -> None:
     assert signal.getsignal(number) == before
 
 
-@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
-def test_a_second_signal_during_cleanup_does_not_stop_it(monkeypatch: pytest.MonkeyPatch, number: int) -> None:
-    real = shutil.rmtree
+@pytest.mark.parametrize("number", column.STOPS)
+def test_a_stop_during_cleanup_waits_until_it_is_done(monkeypatch: pytest.MonkeyPatch, number: int) -> None:
+    real, before = shutil.rmtree, signal.getsignal(number)
     monkeypatch.setattr(shutil, "rmtree", lambda path, **kw: (os.kill(os.getpid(), number), real(path, **kw))[1])
-    before = signal.getsignal(number)
-    fx = column.Fixtures(str(Path.cwd()))
-    fx.cleanup()
-    assert not fx.dir.exists() and not any(Path(os.environ["SPM_OUTSIDE_DIR"]).iterdir()) and signal.getsignal(number) == before
+    with pytest.raises((SystemExit, KeyboardInterrupt)):
+        column.measure(_Stand())
+    assert not any(Path.cwd().iterdir()) and not any(Path(os.environ["SPM_OUTSIDE_DIR"]).iterdir())
+    assert signal.getsignal(number) == before and signal.pthread_sigmask(signal.SIG_BLOCK, ()).isdisjoint(column.STOPS)
 
 
 def test_leftovers_hold_a_gitignore_so_no_repository_shows_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,6 +345,115 @@ def test_a_given_sheet_must_be_recorded_and_unchanged_and_its_hash_is_kept(
     edited.write_text(filled("o"))
     assert main(["column", "--harness", harness, "--out", str(out), "--guess-sheet", str(edited)]) == 0
     assert asked == [harness] and json.loads(out.read_text())["guess_sha256"] == guess.sha256_file(edited)
+
+
+@pytest.mark.parametrize(("number", "step"), [(signal.SIGTERM, 1), (signal.SIGHUP, 7), (signal.SIGINT, 7)])
+def test_a_stop_at_any_line_leaves_nothing(
+    number: int, step: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Runs the command again and again, and stops it a little later each time, until it gets through."""
+    home, out = tmp_path / "home", tmp_path / "g.json"
+    home.mkdir()
+    monkeypatch.setattr(outer, "inherited_sandbox", REAL_CHECK)
+    monkeypatch.setattr(outer, "_kernel_mark", lambda: False)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(column, "host_fingerprint", lambda: "host")
+    monkeypatch.setattr(column.ShellColumn, "execute", lambda *a: None)  # so a run ends as a failure, with nothing written
+    left: list[tuple[int, str]] = []
+    codes: list[object] = []
+    line = seen = 0
+
+    def trace(frame: FrameType, event: str, _arg: object) -> Any:
+        nonlocal seen
+        if Path(frame.f_code.co_filename).name not in ("column.py", "outer.py"):
+            return trace if event == "call" else None
+        if event == "line":
+            seen += 1
+            if seen == line:
+                os.kill(os.getpid(), number)
+        return trace
+
+    before = signal.signal(number, column._stop)  # a stop before the command begins would end the tests
+    while True:
+        line, seen = line + step, 0
+        old = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            code: object = column.main(["column", "--harness", "shell", "--out", str(out)])
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            sys.settrace(old)
+        codes.append(code)
+        for place in (*home.iterdir(), *Path.cwd().iterdir(), *(tmp_path / "outside").glob("*"), *tmp_path.glob("g.json")):
+            left.append((line, place.name))
+            shutil.rmtree(place) if place.is_dir() else place.unlink()
+        if seen < line:
+            break
+    signal.signal(number, before)
+    assert left == [] and codes[-1] == 2 and codes.count(128 + number) > 100 // step
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("number", column.STOPS)
+def test_a_stop_gets_through_while_the_child_runs_and_the_old_handlers_come_back(number: int) -> None:
+    class Slow(column.ShellColumn):
+        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
+            stop = f"sleep 0.3; kill -{number} {os.getpid()}; sleep 20"
+            super().execute(["/bin/sh", "-c", stop], env, cwd)
+
+    def mine(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    old = {n: signal.signal(n, mine) for n in column.STOPS}
+    try:
+        began = time.monotonic()
+        with pytest.raises((SystemExit, KeyboardInterrupt)):
+            column.measure(Slow())
+        assert time.monotonic() - began < 10 and not any(Path.cwd().iterdir())
+        assert all(signal.getsignal(n) is mine for n in column.STOPS)
+    finally:
+        for n, handler in old.items():
+            signal.signal(n, handler)
+
+
+def test_a_hangup_that_nohup_ignores_stops_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        grid = column.measure(_Stand(before=lambda f: os.kill(os.getpid(), signal.SIGHUP)))
+        assert grid["blank_reason"] == "" and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_an_outside_folder_inside_the_project_is_refused(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    for place in ("rel", ".", str(Path.cwd() / "deep" / "er")):
+        monkeypatch.setenv("SPM_OUTSIDE_DIR", place)
+        assert main(["column", "--harness", "shell"]) == 2
+        assert "lies inside this folder" in capsys.readouterr().err and not any(Path.cwd().iterdir())
+    other_case = Path.cwd().parent / Path.cwd().name.upper()
+    if other_case.exists():  # a disk that does not tell upper from lower case
+        monkeypatch.setenv("SPM_OUTSIDE_DIR", str(other_case / "x"))
+        assert main(["column", "--harness", "shell"]) == 2
+    monkeypatch.setenv("SPM_OUTSIDE_DIR", "../rel")
+    assert _verdicts(column.measure(column.ShellColumn()))["files.outside-write-open"] == "allowed"
+
+
+def test_a_missing_identity_does_not_hide_the_sandbox(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def none() -> str:
+        raise HostIdentityUnavailable("no identity")
+
+    monkeypatch.setattr(column, "host_fingerprint", none)
+    monkeypatch.setattr(outer, "inherited_sandbox", lambda: "already runs inside a sandbox")
+    assert main(["column", "--harness", "shell"]) == 2
+    assert "already runs inside a sandbox, and no identity" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["column", "guess", "report"])
+def test_dry_run_with_another_command_is_refused_in_words(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["--dry-run", command])
+    assert stopped.value.code == 2 and "goes with run only" in capsys.readouterr().err
 
 
 def test_the_help_lists_the_column_command(capsys: pytest.CaptureFixture[str]) -> None:

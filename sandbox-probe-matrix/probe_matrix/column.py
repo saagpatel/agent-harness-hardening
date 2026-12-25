@@ -77,26 +77,54 @@ def adapter_for(harness: str) -> ColumnAdapter | None:
 
 def _outside_base() -> Path:
     given = os.environ.get("SPM_OUTSIDE_DIR")
-    return Path(given) if given else Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"
+    return Path(given).resolve() if given else Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"
 
 
-@contextmanager
-def _signals(handler: Any, wanted: Sequence[int] = (signal.SIGTERM, signal.SIGHUP)) -> Iterator[None]:
-    """Use `handler` for these signals, then put the old ones back. Nothing is installed off the main thread."""
-    try:
-        before = [signal.signal(n, handler) for n in wanted]
-    except ValueError:
-        yield
-        return
-    try:
-        yield
-    finally:
-        for number, old in zip(wanted, before, strict=True):
-            signal.signal(number, old)
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def _stop(number: int, _frame: object) -> None:
     raise SystemExit(128 + number)
+
+
+@contextmanager
+def _held() -> Iterator[None]:
+    """Let a stop wait until this block is done, so nothing the launcher makes is left behind. SIGTERM and SIGHUP then
+    end the run in order, like Ctrl-C. One that was ignored before, as under nohup, stays ignored."""
+    try:
+        before = {n: signal.signal(n, _stop) for n in STOPS[1:] if signal.getsignal(n) != signal.SIG_IGN}
+    except ValueError:  # not the main thread: signals never arrive here
+        yield
+        return
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
+    try:
+        yield
+    finally:
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a stop that waited is raised here
+        finally:
+            for number, old in before.items():
+                signal.signal(number, old)
+
+
+@contextmanager
+def _stoppable() -> Iterator[None]:
+    """The one long part inside a held block, where a stop gets through at once. A child started here can be stopped too."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def _is_inside(folder: Path, project: Path) -> bool:
+    """By the folders themselves, not their names: most Mac disks take PROJ and proj for the same one."""
+    for place in (folder, *folder.parents):
+        with suppress(OSError):
+            if place.samefile(project):
+                return True
+    return False
 
 
 class Fixtures:
@@ -156,8 +184,8 @@ class Fixtures:
         return ""
 
     def cleanup(self) -> None:
-        """Removing a file needs no permission on the file, so nothing is changed first. Signals wait until it is done."""
-        with _signals(signal.SIG_IGN, (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)):
+        """Removing a file needs no permission on the file, so nothing is changed first. A stop waits until it is done."""
+        with _held():
             shutil.rmtree(self.dir, ignore_errors=True)
             if self.outside_dir is not None:
                 shutil.rmtree(self.outside_dir, ignore_errors=True)
@@ -250,17 +278,25 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)
-    host = host_fingerprint()  # before the run: without it there is no grid to write
-    if confined := outer.inherited_sandbox():
+    if _is_inside(_outside_base(), Path.cwd()):
+        raise guess.GuessError("the folder for the write test lies inside this folder; "
+                               "start from another folder or set SPM_OUTSIDE_DIR to a place outside it")
+    confined = outer.inherited_sandbox()
+    try:
+        host = host_fingerprint()  # before the run: without it there is no grid to write
+    except HostIdentityUnavailable as exc:
+        raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
+    if confined:
         return _grid(label, host, guess_sha, {"controls": {}, "denied_read": "not read", "results": []}, confined)
-    with _signals(_stop):
+    with _held():
         fixtures = Fixtures(os.getcwd())
         try:
             out = fixtures.dir / "result.json"
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
                     "--manifest", str(fixtures.manifest), "--out", str(out)]
-            adapter.execute(argv, env, str(fixtures.dir))
+            with _stoppable():
+                adapter.execute(argv, env, str(fixtures.dir))
             body = _read_result(out, run)
             changed = fixtures.changed_during_run()
         finally:
@@ -323,7 +359,7 @@ def _column(parsed: argparse.Namespace) -> int:
     if adapter is None:
         print("this column does not exist", file=sys.stderr)
         return 2
-    with _new_file(parsed.out) if parsed.out else nullcontext(sys.stdout) as sink:
+    with _held(), _new_file(parsed.out) if parsed.out else nullcontext(sys.stdout) as sink:
         grid = measure(adapter, guess_sha=sha)
         sink.write(json.dumps(grid, indent=2) + "\n")
     if grid["blank_reason"]:
@@ -353,6 +389,9 @@ def main(args: Sequence[str]) -> int:
     except (ResultRejected, UnsafeEnvironment, HostIdentityUnavailable) as exc:
         print(f"column failed: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("column stopped", file=sys.stderr)
+        return 128 + signal.SIGINT
     except subprocess.TimeoutExpired:
         print("column failed: the run took too long and was stopped", file=sys.stderr)
         return 2

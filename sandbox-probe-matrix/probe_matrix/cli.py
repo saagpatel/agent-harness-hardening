@@ -62,6 +62,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands.add_parser("guess", help="blank guess sheet and its hash record")
     commands.add_parser("column", help="measure one column and write its grid")
     parsed = parser.parse_args(args)
+    if parsed.command != "run":  # these take their own arguments, before any option of this parser
+        parser.error("--dry-run goes with run only")
     from probe_matrix.probes import register_all
 
     register_all()  # core probes + the three wings
