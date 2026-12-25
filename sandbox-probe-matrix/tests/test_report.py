@@ -20,7 +20,7 @@ def grids():
                     {'probe_id': 'files.read', 'category': 'files', 'verdict': verdict,
                      'detail': '/private/example', 'harness': harness, 'mode': 'default',
                      'elapsed_ms': 12}]}
-    return [grid('shell', 'blocked'), grid('other', 'allowed')]
+    return [grid('shell', 'blocked'), grid('claude-code', 'allowed')]
 
 
 def test_baseline_and_diff(tmp_path):
@@ -63,8 +63,8 @@ def test_other_transitions_and_invalid_data():
     current[0]['results'][0]['verdict'] = 'error'
     current.pop()
     current.append(deepcopy(original[0]))
-    current[1]['harness'] = 'new'
-    current[1]['results'][0]['harness'] = 'new'
+    for part in (current[1], current[1]['results'][0]):
+        part.update(harness='codex', mode='read-only')
     diff = diff_against_baseline(current, original)
     assert {c.classification for c in diff.cells} == {'changed', 'removed', 'new'}
     current[0]['results'][0]['probe_id'] = '/private/example'

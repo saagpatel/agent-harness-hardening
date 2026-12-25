@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import errno
 import importlib
+import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -64,14 +66,66 @@ def test_a_large_output_and_a_large_prompt_get_through_and_a_limit_holds(tmp_pat
     assert _gone(tmp_path / "pid")
 
 
-def test_the_status_is_true_although_a_parent_ignored_the_news_of_ended_children(tmp_path: Path) -> None:
+DEAF = "import signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+
+
+@pytest.mark.parametrize(("status", "verdict"), [(0, "allowed"), (2, "skipped"), (3, "blocked")])
+def test_a_probe_tells_how_its_child_ended_although_a_parent_ignored_ended_children(tmp_path: Path, status: int, verdict: str) -> None:
+    code = DEAF + f"from probes.core import network; network._DNS_CHECK = 'import sys; sys.exit({status})'; from probe_matrix.cli import main; " \
+        "sys.exit(main(['run', '--probe', 'network.dns-public']))"
+    done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True)
+    assert done.returncode == 0 and json.loads(done.stdout)["results"][0]["verdict"] == verdict
+
+
+def test_a_run_tells_how_the_program_ended_although_a_parent_ignored_ended_children(tmp_path: Path) -> None:
+    code = DEAF + "from probe_matrix.process import run_in_own_group as run; " \
+        "print([run(['/bin/sh', '-c', c], {}, '.', 60)[0] for c in ('exit 3', 'kill -9 $$', 'exit 0')], signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)"
+    assert subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True).stdout == "[3, -9, 0] True\n"
+
+
+def test_another_thread_refuses_to_run_while_ended_children_are_ignored(tmp_path: Path) -> None:
+    raised: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            _run("sys.exit(3)", tmp_path)
+        except BaseException as exc:
+            raised.append(exc)
+
     before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
-        for end, status in (("sys.exit(3)", 3), ("os.kill(os.getpid(), 9)", -9), ("sys.exit(0)", 0)):
-            assert _run(end, tmp_path)[0] == status and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
-        assert _run("print(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)", tmp_path) == (0, b"True\n")
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
     finally:
         signal.signal(signal.SIGCHLD, before)
+    assert [type(exc) for exc in raised] == [RuntimeError]
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_two_stops_in_the_cleanup_leave_every_handler_as_it_was(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raises: bool) -> None:
+    called: list[int] = []
+
+    def mine(number: int, _frame: FrameType | None) -> None:
+        assert all(signal.getsignal(n) is mine for n in process.STOPS)
+        called.append(number)
+        if raises:
+            raise SystemExit(128 + number)
+
+    def both() -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    before = {n: signal.signal(n, mine) for n in process.STOPS}
+    try:
+        _at_cleanup(monkeypatch, both)
+        with pytest.raises(SystemExit) as stopped:
+            _run(HELPER + "print('done')", tmp_path)
+        assert stopped.value.code in (129, 143) and len(called) == (1 if raises else 2) and _gone(tmp_path / "pid")
+        assert all(signal.getsignal(n) is mine for n in process.STOPS)
+    finally:
+        for n, handler in before.items():
+            signal.signal(n, handler)
 
 
 def test_a_program_that_does_not_go_is_not_waited_for_without_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
