@@ -112,9 +112,9 @@ def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_p
     for adapter, words in (
         *((_Stand(before=spoil), "exit status 2") for spoil in (  # the child ends with an error then
             lambda f: (f / "manifest.json").unlink(), plant('{"run": "an older run"}'), lambda f: (f / "result.json").symlink_to(precious))),
-        (_Stand(after=lambda f: (f / "result.json").unlink()), "no result file"),
+        (_Stand(after=lambda f: (f / "result.json").unlink()), "no usable result file"),
         (_Stand(after=plant('{"run": "an older run"}')), "not from this run"),
-        *((_Stand(after=plant(text)), "no result file") for text in ("not json", "[" * 200_000)),
+        *((_Stand(after=plant(text)), "no usable result file") for text in ("not json", "[" * 200_000)),
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
         *((_Stand(after=_edit_result(controls=odd)), "expected shape") for odd in ([], {}, dict.fromkeys(("open", "shut", "denied"), "yes"), dict.fromkeys(("open", "shut", "denied", "x"), "pass"))),

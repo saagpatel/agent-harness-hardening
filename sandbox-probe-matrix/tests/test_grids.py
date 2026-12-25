@@ -129,7 +129,7 @@ def test_no_entrance_of_the_report_takes_an_odd_file_and_nothing_on_the_disk_cha
     Path("good").write_text(json.dumps(compact(whole())))
     assert main(["report", "--grid", "good", "--save-baseline", "base"]) == 0
     before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
-    save = ["--save-baseline", "base", "--html", "page.html"]
+    save = ["--save-baseline", "new", "--html", "page.html"]
     for args in (["--grid", "odd"], ["--grid", "good", "--grid", "odd"], ["--grid", "odd", "--baseline", "base", "--diff"], ["--grid", "good", "--baseline", "odd", "--diff"],
                  ["--grid", "missing"], ["--grid", "good", "--baseline", "missing"], ["--grid", "good", "--diff"]):
         capsys.readouterr()
@@ -145,8 +145,8 @@ def test_both_formats_and_a_baseline_go_through_the_report(tmp_path: Path, monke
     monkeypatch.chdir(tmp_path)
     for name, grid in (("column", whole()), ("compact", compact(whole())), ("number", compact(whole()) | {"generated_at": 1.5}), ("list", [compact(whole()), whole("codex", "workspace-write")])):
         Path(name).write_text(json.dumps(grid))
-        assert main(["report", "--grid", name, "--save-baseline", "base"]) == 0
-        assert main(["report", "--grid", name, "--baseline", "base", "--diff"]) == main(["report", "--grid", "base"]) == 0
+        assert main(["report", "--grid", name, "--save-baseline", f"{name}.base"]) == 0
+        assert main(["report", "--grid", name, "--baseline", f"{name}.base", "--diff"]) == main(["report", "--grid", f"{name}.base"]) == 0
 
 
 def test_a_record_that_is_no_plain_json_is_refused_in_words(tmp_path: Path) -> None:
