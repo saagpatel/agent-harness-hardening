@@ -219,9 +219,8 @@ def test_baseline_not_replaced_when_html_write_fails(tmp_path):
     # HTML destination is an existing directory -> write fails.
     bad_html = tmp_path / "html_dir"
     bad_html.mkdir()
-    with pytest.raises((IsADirectoryError, OSError, PermissionError)):
-        report.main(["--grid", str(cur), "--baseline", str(base), "--diff",
-                     "--save-baseline", str(base), "--html", str(bad_html)])
+    assert report.main(["--grid", str(cur), "--baseline", str(base), "--diff",
+                        "--save-baseline", str(base), "--html", str(bad_html)]) == 2
     # Baseline still holds the pre-run (blocked) state: the regression is not lost.
     assert base.read_text() == original
 
