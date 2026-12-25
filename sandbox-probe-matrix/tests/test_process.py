@@ -45,6 +45,35 @@ def test_a_helper_that_holds_the_output_open_is_ended_and_not_waited_for(tmp_pat
     assert time.monotonic() - began < 30 and _gone(tmp_path / "pid")
 
 
+def _alive(group: int) -> list[str]:
+    listed = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, check=True).stdout
+    return [line for line in listed.splitlines() if line.split()[0] == str(group) and not {"Z", "E"} & set(line.split()[1])]
+
+
+def test_a_group_that_is_starting_programs_is_ended_as_a_whole(tmp_path: Path) -> None:
+    busy = "i=0; while [ $i -lt 400 ]; do /bin/sleep 20 & i=$((i+1)); done & /bin/sleep 0.05; echo $$"
+    for _ in range(12):  # one kill alone missed a helper in about every third run on a Mac
+        status, said = process.run_in_own_group(["/bin/sh", "-c", busy], ENV, str(tmp_path), 60, capture=True)
+        assert status == 0 and _alive(int(said)) == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux reaches every member with one kill")
+@pytest.mark.parametrize("missed", [1, 3, None])
+def test_a_kill_that_missed_a_helper_is_repeated_and_a_group_that_stays_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missed: int | None) -> None:
+    real, calls = os.killpg, []
+    monkeypatch.setattr(process, "END_LIMIT", 5.0 if missed else 0.3)
+    monkeypatch.setattr(os, "killpg", lambda *a: calls.append(a) if missed is None or len(calls) < missed else real(*a))
+    try:
+        if missed:
+            assert _run(HELPER + "print('done')", tmp_path) == (0, b"done\n") and _gone(tmp_path / "pid")
+        else:
+            with pytest.raises(ResultRejected, match="could not be ended"):  # the leader has ended, its helper has not
+                _run(HELPER + "print('done')", tmp_path)
+    finally:
+        if missed is None:
+            os.kill(int((tmp_path / "pid").read_text()), signal.SIGKILL)
+
+
 def test_a_helper_outside_the_group_is_not_waited_for(tmp_path: Path) -> None:
     away = "open('pid', 'w').write(str(subprocess.Popen(['/bin/sleep', '60'], start_new_session=True).pid)); print('done')"
     try:
@@ -247,13 +276,46 @@ def test_a_handler_that_raises_nothing_still_ends_the_run_and_an_ignored_stop_do
 
     before = signal.signal(signal.SIGHUP, mine)
     try:
-        with pytest.raises(SystemExit) as stopped:
-            _run(HELPER + ("time.sleep(60)" if moment is _at_start else "print('done')"), tmp_path)
-        assert stopped.value.code == 129 and called == [signal.SIGHUP] and signal.getsignal(signal.SIGHUP) is mine and _gone(tmp_path / "pid")
+        if moment is _at_the_mask:  # nothing is left to end then, so it is as if it came right after the run
+            assert _run(HELPER + "print('done')", tmp_path) == (0, b"done\n")
+        else:
+            with pytest.raises(SystemExit) as stopped:
+                _run(HELPER + ("time.sleep(60)" if moment is _at_start else "print('done')"), tmp_path)
+            assert stopped.value.code == 129
+        assert called == [signal.SIGHUP] and signal.getsignal(signal.SIGHUP) is mine and _gone(tmp_path / "pid")
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         assert _run(HELPER + "print('done')", tmp_path) == (0, b"done\n")
     finally:
         signal.signal(signal.SIGHUP, before)
+
+
+def test_every_key_and_message_that_ends_a_program_is_a_stop() -> None:
+    assert set(process.STOPS) == {signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP}
+
+
+def test_a_stop_that_the_parent_holds_back_stays_held_back(tmp_path: Path) -> None:
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP])
+    before = signal.signal(signal.SIGHUP, _raise)
+    try:
+        os.kill(os.getpid(), signal.SIGHUP)
+        assert _run("sys.exit(3)", tmp_path) == (3, b"") and signal.SIGHUP in signal.sigpending()
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # this forgets the one that waits
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_a_second_stop_while_the_mask_is_put_back_finds_its_own_handler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = {n: signal.signal(n, _raise) for n in process.STOPS}
+    try:
+        _at_cleanup(monkeypatch, lambda: os.kill(os.getpid(), signal.SIGTERM))
+        _at_the_mask(monkeypatch, lambda: os.kill(os.getpid(), signal.SIGINT))
+        with pytest.raises(SystemExit):
+            _run(HELPER + "print('done')", tmp_path)
+        assert _gone(tmp_path / "pid") and all(signal.getsignal(n) is _raise for n in process.STOPS)
+    finally:
+        for n, handler in before.items():
+            signal.signal(n, handler)
 
 
 def test_a_program_that_cannot_start_leaves_the_stops_as_they_were_and_a_started_one_can_be_stopped(tmp_path: Path) -> None:
