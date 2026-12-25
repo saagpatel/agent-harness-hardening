@@ -132,7 +132,7 @@ def parse(text: str) -> dict[str, list[str]]:
             quick[heading][match.group(1)] = re.sub(r"[\s,]", "", match.group(2)).lower()
             continue
         found = re.search(r"<sub>([^<]+)</sub>", line)
-        if line.startswith("|") and found and found.group(1) != "example":
+        if line.startswith("|") and found:
             if not heading:
                 raise GuessError("a table row stands above the first heading")
             cells = [c for c in line.strip().strip("|").split("|")]
@@ -229,11 +229,10 @@ def main(args: Sequence[str]) -> int:
     parsed = parser.parse_args(list(args))
     try:
         if parsed.action == "init":
-            out = parsed.out.resolve()
-            if inside_git(out):
+            if inside_git(parsed.out):
                 raise GuessError("keep the sheet outside any git repository")
             try:
-                with out.open("x", encoding="utf-8") as sheet:
+                with parsed.out.open("x", encoding="utf-8") as sheet:
                     sheet.write(render_blank())
             except FileExistsError as exc:
                 raise GuessError("sheet already exists; not overwriting") from exc
