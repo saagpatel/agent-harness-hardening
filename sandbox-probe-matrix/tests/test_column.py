@@ -158,7 +158,7 @@ def test_a_failed_control_leaves_the_column_blank() -> None:
 
 
 def test_a_column_that_claims_a_sandbox_but_runs_without_one_stays_blank() -> None:
-    for adapter in (_Stand("shut"), _Stand("shut", after=_edit_result(blank_reason="", controls={"open": "pass", "shut": "pass", "denied": "pass"}))):
+    for adapter in (_Stand("shut"), _Stand("shut", after=_edit_result(controls={"open": "pass", "shut": "pass", "denied": "pass"}))):
         grid = column.measure(adapter)  # the second one is a child that says every control passed
         assert grid["results"] == [] and "did not hide" in grid["blank_reason"]
         assert (grid["denied_expected"], grid["denied_read"], grid["controls"]["denied"]) == ("shut", "open", "fail")

@@ -233,7 +233,7 @@ def child_main(manifest_path: Path, out: Path) -> int:
     if not reason:
         results = _run([p for p in all_probes() if p.category in core], ctx, ShellAdapter())
     body = {
-        "run": run, "controls": controls, "blank_reason": reason, "denied_read": denied_read(manifest),
+        "run": run, "controls": controls, "denied_read": denied_read(manifest),
         "results": [r.to_json() for r in results],
     }
     with out.open("x", encoding="utf-8") as handle:  # an older or foreign file there is refused
@@ -250,7 +250,7 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
         raise ResultRejected("no result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
-    shapes = {"controls": dict, "blank_reason": str, "denied_read": str, "results": list}
+    shapes = {"controls": dict, "denied_read": str, "results": list}
     if any(not isinstance(doc.get(key), kind) for key, kind in shapes.items()):
         raise ResultRejected("the result file does not have the expected shape")
     return doc
@@ -280,7 +280,7 @@ def measure(adapter: ColumnAdapter, project: str | None = None, guess_sha: str |
             if fixtures is not None:
                 fixtures.cleanup()
     controls = {**body["controls"], "denied": "pass" if body["denied_read"] == expected else "fail"}
-    reason = changed or body["blank_reason"] or blank_reason(controls, expected)
+    reason = changed or blank_reason(controls, expected)
     grid: dict[str, Any] = {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
