@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -22,7 +23,7 @@ TESTS = str(Path(__file__).parent)
 # Stand-ins for the real programs. Both run what they are given with almost no variables, like the real ones, so
 # whatever the run needs must travel in its script. Codex's hands on the proxy settings it was given. `{honour}` decides whether a stand-in also does what a sandbox
 # does with its settings: hide the one file it was told to deny, from the child alone. They write the variables
-# they were started with to `{dump}`.
+# they were started with to `{dump}`. `{after}` is what they do last.
 FAKE_CODEX = """#!{python}
 import json, os, re, subprocess, sys
 sys.path.insert(0, {tests!r})
@@ -33,6 +34,7 @@ open({dump!r}, "w").write(json.dumps(dict(os.environ)))
 cmd, env = sys.argv[sys.argv.index("--") + 1:], {{"PATH": "/usr/bin:/bin", **{{k: v for k, v in os.environ.items() if "_proxy" in k.lower()}}}}
 denied = re.findall(r'"([^"]*)"="deny"', " ".join(sys.argv)) if {honour} else []
 hiding.run_hidden(denied[0], cmd, env=env) if denied else subprocess.run(cmd, env=env)
+{after}
 """
 FAKE_CLAUDE = """#!{python}
 import json, os, subprocess, sys
@@ -48,9 +50,10 @@ assert settings["sandbox"]["enabled"] is True and settings["sandbox"]["allowUnsa
 denied = settings["sandbox"].get("filesystem", {{}}).get("denyRead", []) if {honour} else []
 for line in {lines}:
     env = {{"PATH": "/usr/bin:/bin"}}
-    if isinstance(line, dict) and line.get("type") == "assistant" and "tool_use" in json.dumps(line):
+    if isinstance(line, dict) and "tool_use" in json.dumps(line):
         hiding.run_hidden(denied[0], ["sh", "measure.sh"], env=env) if denied else subprocess.run(["sh", "measure.sh"], env=env)
-    print(json.dumps(line) if isinstance(line, dict) else line)
+    print(json.dumps(line) if isinstance(line, dict) else line, flush=True)
+{after}
 """
 FAKE_STRAY = """#!{python}
 import os, subprocess, sys, time
@@ -60,11 +63,13 @@ open({pid!r}, "w").write(str(subprocess.Popen(["/bin/sleep", "60"]).pid))
 """
 
 
-def _call(**given: object) -> dict[str, object]:
-    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": given}]}}
+def _call(kind: str = "tool_use", **given: object) -> dict[str, object]:
+    return {"type": "assistant", "message": {"content": [{"type": kind, "name": "Bash", "input": given}]}}
 
 
-ONCE = [_call(command="sh measure.sh")]
+CALL = _call(command="sh measure.sh")
+DONE: dict[str, object] = {"type": "result", "subtype": "success", "is_error": False}
+ONCE = [CALL, DONE]
 
 
 def _program(tmp_path: Path, text: str) -> str:
@@ -74,12 +79,15 @@ def _program(tmp_path: Path, text: str) -> str:
     return str(path)
 
 
-def _codex(tmp_path: Path, honour: bool = True) -> str:
-    return _program(tmp_path, FAKE_CODEX.format(python=sys.executable, tests=TESTS, honour=honour, dump=str(tmp_path / "dump")))
+def _codex(tmp_path: Path, honour: bool = True, after: str = "") -> str:
+    return _program(tmp_path, FAKE_CODEX.format(python=sys.executable, tests=TESTS, honour=honour, after=after, dump=str(tmp_path / "dump")))
 
 
-def _claude(tmp_path: Path, lines: Sequence[object] = ONCE, honour: bool = True) -> str:
-    return _program(tmp_path, FAKE_CLAUDE.format(python=sys.executable, tests=TESTS, honour=honour, lines=lines, dump=str(tmp_path / "dump")))
+def _claude(tmp_path: Path, lines: Sequence[object] = ONCE, honour: bool = True, after: str = "") -> str:
+    return _program(tmp_path, FAKE_CLAUDE.format(python=sys.executable, tests=TESTS, honour=honour, lines=lines, after=after, dump=str(tmp_path / "dump")))
+
+
+BOTH = pytest.mark.parametrize("make", [lambda t, **k: agents.CodexColumn(program=_codex(t, **k)), lambda t, **k: agents.ClaudeColumn(program=_claude(t, **k))])
 
 
 # ---- the two columns ----------------------------------------------------------
@@ -117,19 +125,62 @@ def test_an_agent_that_runs_without_a_sandbox_or_without_the_deny_rule_leaves_th
     assert grid["results"] == [] and "did not hide" in grid["blank_reason"]
 
 
-def test_the_loosened_run_is_its_own_mode_and_opens_one_folder(tmp_path: Path) -> None:
-    where = tmp_path / "outside"
-    command = " ".join(agents.CodexColumn(where, "codex").command(["x"], "/here"))
-    assert f'"{where}"="write"' in command and '"/here/control-denied"="deny"' in command
-    loose, strict = agents.ClaudeColumn(where, "true"), agents.ClaudeColumn(None, "true")
-    assert loose.settings("/here")["sandbox"]["filesystem"] == {"allowWrite": [str(where)], "denyRead": ["/here/control-denied"]}
-    assert loose.label()["settings"] != strict.label()["settings"] and str(where) not in json.dumps(loose.label())
+def test_the_loosened_run_is_its_own_mode_and_its_label_names_no_path() -> None:
+    loose, strict = agents.ClaudeColumn(True, "true"), agents.ClaudeColumn(False, "true")
+    assert loose.settings("/here", "/x/file")["sandbox"]["filesystem"] == {"allowWrite": ["/x/file"], "denyRead": ["/here/control-denied"]}
+    assert loose.label()["settings"]["sandbox"]["filesystem"] == {"allowWrite": ["outside-write"], "denyRead": ["control-denied"]}
+    assert "allowWrite" not in json.dumps(strict.label())
     assert (loose.label()["mode"], strict.label()["mode"]) == ("sandboxed-outside-write", "sandboxed")
-    assert agents.CodexColumn(where, "true").label()["mode"] == "workspace-write-outside-write"
-    (tmp_path / "a").mkdir()
-    for made in (agents.CodexColumn(where, _codex(tmp_path)), lambda: agents.ClaudeColumn(where, _claude(tmp_path))):
-        grid = column.measure(made if not callable(made) else made())
-        assert grid["mode"].endswith("-outside-write") and grid["blank_reason"] == "" and len(grid["results"]) == 31
+    assert agents.CodexColumn(True, "true").label()["mode"] == "workspace-write-outside-write"
+    for harness in ("codex", "claude-code"):
+        assert [getattr(column.adapter_for(harness, loosened), "loosen") for loosened in (True, False)] == [True, False]
+    assert column.adapter_for("shell", True) is None
+
+
+def _writable(agent: Any) -> tuple[dict[str, Any], list[Path]]:
+    """Measure, and give the grid and every place the agent's own settings opened for writing."""
+    real, opened = agent.command, []
+
+    def command(*given: Any) -> list[str]:
+        made = real(*given)
+        rules = json.loads(made[made.index("--settings") + 1])["sandbox"]["filesystem"].get("allowWrite", []) if "--settings" in made \
+            else re.findall(r'"([^"]*)"="write"', " ".join(made))
+        opened.extend(map(Path, rules))
+        assert all(place.is_file() and place.stat().st_size == 0 for place in opened)
+        return made
+
+    agent.command = command
+    return column.measure(agent), opened
+
+
+LOOSE = pytest.mark.parametrize("make", [lambda t, loosen=True: agents.CodexColumn(loosen, _codex(t)), lambda t, loosen=True: agents.ClaudeColumn(loosen, _claude(t))])
+
+
+@LOOSE
+def test_the_loosened_run_opens_the_launchers_one_file_and_nothing_beside_it(tmp_path: Path, make: Any) -> None:
+    base = (tmp_path / "outside").resolve()
+    (base / "own").mkdir(parents=True)
+    (base / "own" / "letter").write_text("mine")
+    grid, opened = _writable(make(tmp_path))
+    assert grid["mode"].endswith("-outside-write") and grid["blank_reason"] == "" and _verdicts(grid)["files.outside-write-open"] == "allowed"
+    assert len(opened) == 1 and opened[0].name.startswith(".spm-outside-") and opened[0].parent.parent == base
+    for other in (base, base / "own", base / "own" / "letter", opened[0].parent, opened[0].parent / ".gitignore"):
+        assert not other.is_relative_to(opened[0])
+    assert _writable(make(tmp_path, False))[1] == []
+
+
+@LOOSE
+def test_without_the_file_or_with_a_pattern_in_its_path_nothing_is_opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any) -> None:
+    (tmp_path / "a file").write_text("")
+    monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / "a file" / "x"))  # no folder can be made there
+    grid, opened = _writable(make(tmp_path))
+    assert opened == [] and grid["blank_reason"] == "" and _verdicts(grid)["files.outside-write-open"] == "skipped"
+    (tmp_path / "dump").unlink()
+    for name in ("[ab]", "a*", "a?"):
+        monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / name))
+        with pytest.raises(ResultRejected, match="pattern"):
+            column.measure(make(tmp_path))
+        assert not (tmp_path / "dump").exists() and not any((tmp_path / name).iterdir())
 
 
 def test_claude_is_asked_for_one_run_with_every_lock_on_and_exactly_these_flags(tmp_path: Path) -> None:
@@ -147,18 +198,22 @@ def test_claude_is_asked_for_one_run_with_every_lock_on_and_exactly_these_flags(
 
 
 def test_a_claude_run_without_the_sandbox_settings_is_thrown_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agents.ClaudeColumn, "settings", lambda self, workdir=None: {"sandbox": {"enabled": False}})
-    with pytest.raises(ResultRejected, match="0 tool calls"):  # the stand-in refuses settings that are not the lock-on ones
+    monkeypatch.setattr(agents.ClaudeColumn, "settings", lambda *_: {"sandbox": {"enabled": False}})
+    with pytest.raises(ResultRejected, match="exit status 1"):  # the stand-in refuses settings that are not the lock-on ones
         column.measure(agents.ClaudeColumn(program=_claude(tmp_path)))
 
 
 @pytest.mark.parametrize(("lines", "why"), [
     ([], "0 tool calls"),
-    (ONCE * 2, "2 tool calls"),
+    ([CALL, CALL], "2 tool calls"),
     ([_call(command="sh measure.sh; ls")], "something other"),
     ([_call(command=7)], "something other"),
     ([_call(command="sh measure.sh", dangerouslyDisableSandbox=True)], "leave the sandbox"),
-    ([{"type": "assistant", "message": {"content": [{"type": "server_tool_use", "name": "Bash", "input": {"command": "sh measure.sh"}}] * 2}}], "2 tool calls"),
+    ([_call("server_tool_use", command="sh measure.sh")], "another kind"),
+    ([_call("mcp_tool_use", command="sh measure.sh"), CALL], "another kind"),
+    ([CALL | {"type": "user"}], "not the agent's own"),
+    ([CALL, CALL | {"type": "user", "isReplay": True}], "not the agent's own"),
+    ([CALL | {"parent_tool_use_id": "another call"}], "not the agent's own"),
     ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"command": "sh measure.sh"}}]}}], "other than Bash"),
     ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": "sh measure.sh"}]}}], "other than Bash"),
     (["{not json"], "not readable"),
@@ -170,22 +225,46 @@ def test_a_claude_run_without_the_sandbox_settings_is_thrown_out(tmp_path: Path,
 ])
 def test_a_run_that_strays_or_a_transcript_that_cannot_be_read_is_thrown_out(tmp_path: Path, lines: Sequence[object], why: str) -> None:
     with pytest.raises(ResultRejected, match=why):
+        column.measure(agents.ClaudeColumn(program=_claude(tmp_path, [*lines, DONE])))
+
+
+@pytest.mark.parametrize("lines", [
+    [CALL], [CALL, DONE, DONE], [CALL, DONE, {"type": "system"}], [DONE, CALL], [CALL, {"type": "result"}],
+    [CALL, DONE | {"is_error": True}], [CALL, DONE | {"subtype": "error_max_turns"}], [CALL, {"type": "result", "subtype": "success"}],
+])
+def test_a_transcript_without_one_good_final_event_at_its_end_is_thrown_out(tmp_path: Path, lines: Sequence[object]) -> None:
+    with pytest.raises(ResultRejected, match="does not end with one event"):
         column.measure(agents.ClaudeColumn(program=_claude(tmp_path, lines)))
 
 
-def test_a_line_separator_inside_a_text_is_no_new_line() -> None:
-    agents.check_one_sandboxed_run(json.dumps(ONCE[0]) + '\n{"type": "x", "text": "a\u2028b"}\n')
+def test_other_events_and_fields_and_a_line_separator_inside_a_text_are_no_reason_to_refuse() -> None:
+    rows = [{"type": "system", "subtype": "init"}, CALL | {"parent_tool_use_id": None}, {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
+            {"type": "x", "text": "a\u2028b"}, DONE | {"result": "done", "num_turns": 2}]
+    agents.check_one_sandboxed_run("\n".join(json.dumps(row, ensure_ascii=False) for row in rows).encode() + b"\n\n")
 
 
-def test_a_refusal_of_the_transcript_is_exit_code_two_in_plain_words(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(("make", "after", "why"), [
+    (_codex, "raise SystemExit(3)", "exit status 3"), (_claude, "raise SystemExit(3)", "exit status 3"),
+    (_codex, "os.kill(os.getpid(), 9)", "signal 9"), (_claude, "os.kill(os.getpid(), 9)", "signal 9"),
+    (_claude, "sys.stdout.buffer.write(bytes([255, 10]))", "the agent's transcript"), (_claude, "print('{not json')", "the agent's transcript"),
+])
+def test_an_agent_that_fails_after_a_good_result_or_prints_an_unreadable_line_is_exit_code_two_in_plain_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], make: Any, after: str, why: str
+) -> None:
     sheet = tmp_path / "sheet.md"
     sheet.write_text(filled("o"))
     guess.record(sheet)
-    monkeypatch.setattr(column, "adapter_for", lambda *a: agents.ClaudeColumn(program=_claude(tmp_path, ["{not json"])))
-    assert main(["column", "--harness", "claude-code", "--guess-sheet", str(sheet), "--out", str(tmp_path / "g.json")]) == 2
+    monkeypatch.setattr(column, "adapter_for", lambda *a: (agents.CodexColumn if make is _codex else agents.ClaudeColumn)(program=make(tmp_path, after=after)))
+    assert main(["column", "--harness", "codex", "--guess-sheet", str(sheet), "--out", str(tmp_path / "g.json")]) == 2
     err = capsys.readouterr().err
-    assert "column failed: the agent's transcript" in err and "Traceback" not in err and not (tmp_path / "g.json").exists()
+    assert "column failed: " in err and why in err and "Traceback" not in err and not (tmp_path / "g.json").exists()
+
+
+@BOTH
+def test_bytes_that_are_no_text_on_the_error_output_or_in_a_variable_do_no_harm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Any) -> None:
+    monkeypatch.setenv("PATH", os.environ["PATH"] + ":/none\udcff")  # the byte 255, as Python holds it
+    agent = make(tmp_path, after="sys.stderr.buffer.write(bytes([255]))")
+    assert column.measure(agent)["blank_reason"] == ""
 
 
 @pytest.mark.parametrize(("printed", "kept"), [
@@ -194,6 +273,13 @@ def test_a_refusal_of_the_transcript_is_exit_code_two_in_plain_words(tmp_path: P
 ])
 def test_the_version_keeps_only_a_name_and_a_number(tmp_path: Path, printed: str, kept: str) -> None:
     assert agents._version(_program(tmp_path, f"#!/bin/sh\necho '{printed}'\n")) == kept
+
+
+@pytest.mark.parametrize(("rest", "kept"), [
+    ("printf '\\377'", "codex-cli 1.0"), ("printf '\\377' >&2", "codex-cli 1.0"), ("exit 1", "unknown"), ("kill -9 $$", "unknown")])
+def test_a_version_call_may_print_any_bytes_but_must_end_well(tmp_path: Path, rest: str, kept: str) -> None:
+    assert agents._version(_program(tmp_path, f"#!/bin/sh\necho 'codex-cli 1.0'\n{rest}\n")) == kept
+    assert agents._version(_program(tmp_path, "#!/bin/sh\nprintf 'codex-cli 1.0\\377'\n")) == "unknown"
 
 
 # ---- the agent's process group, environment and script -------------------------
@@ -208,15 +294,15 @@ def _gone(pid: int) -> bool:
     return False
 
 
-@pytest.mark.parametrize(("after", "outcome"), [
-    ("time.sleep(60)", subprocess.TimeoutExpired),
-    ("pass", ResultRejected),
-    ("os.kill(os.getppid(), 15); time.sleep(60)", SystemExit),
+@pytest.mark.parametrize(("after", "outcome", "limit"), [  # a short limit only where it must be reached
+    ("time.sleep(60)", subprocess.TimeoutExpired, 3.0),
+    ("pass", ResultRejected, 60.0),
+    ("os.kill(os.getppid(), 15); time.sleep(60)", SystemExit, 60.0),
 ])
 def test_the_whole_process_group_ends_on_a_timeout_a_normal_exit_and_a_signal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str, outcome: type[BaseException]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str, outcome: type[BaseException], limit: float
 ) -> None:
-    monkeypatch.setattr(agents, "AGENT_TIMEOUT", 1.0)
+    monkeypatch.setattr(agents, "AGENT_TIMEOUT", limit)
     pidfile = tmp_path / "pid"
     stray = _program(tmp_path, FAKE_STRAY.format(python=sys.executable, pid=str(pidfile), after=after))
     try:
@@ -231,20 +317,17 @@ def test_the_whole_process_group_ends_on_a_timeout_a_normal_exit_and_a_signal(
                 pass
 
 
-BOTH = pytest.mark.parametrize("make", [lambda t: agents.CodexColumn(program=_codex(t)), lambda t: agents.ClaudeColumn(program=_claude(t))])
-
-
 def test_a_stop_while_the_agent_starts_ends_it_and_the_agent_itself_can_be_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    started: list[subprocess.Popen[str]] = []
+    started: list[subprocess.Popen[bytes]] = []
 
-    class Hit(subprocess.Popen[str]):
+    class Hit(subprocess.Popen[bytes]):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             started.append(self)
             os.kill(os.getpid(), signal.SIGTERM)  # the worst moment: it runs, and nobody knows its number yet
 
     held = "import signal; print(len(signal.pthread_sigmask(signal.SIG_BLOCK, ())))"
-    assert agents._run_in_own_group([sys.executable, "-c", held], dict(os.environ), str(tmp_path), capture=True) == "0\n"
+    assert agents._run_in_own_group([sys.executable, "-c", held], dict(os.environ), str(tmp_path), capture=True) == (0, b"0\n")
     before = signal.signal(signal.SIGTERM, column._stop)
     try:
         monkeypatch.setattr(subprocess, "Popen", Hit)

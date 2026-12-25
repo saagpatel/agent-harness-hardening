@@ -112,10 +112,12 @@ Results stay on your machine.
 Codex runs the measurement directly under `codex sandbox` with its built-in `:workspace`
 profile. Claude Code has no such command, so it is asked to run one fixed script, in Manual
 mode with the sandbox on and no way to leave it. A run is thrown out unless the transcript
-shows exactly one tool call, with the Bash tool, running that script. A transcript line that
-cannot be read is a refusal too. Each agent starts in a session of its own, and its whole process
-group is ended on every exit. A process that leaves this group is not. After a SIGKILL of the launcher the
-agent itself goes on: end it by hand.
+shows exactly one tool call, made by the agent itself with the Bash tool, running that script, and ends
+with the one event that says the run ended well. A transcript line that cannot be read is a refusal
+too. So is any exit status other than 0, of either agent, even if a result was written.
+
+Each agent starts in a session of its own, and its whole process group is ended on every exit. A process that
+leaves this group is not. After a SIGKILL of the launcher the agent itself goes on: end it by hand.
 
 The version in the label comes from the same program, found once, asked with the same environment.
 Codex loads your own `config.toml` here too, so the profile of a run gets a random name that no table there
@@ -127,9 +129,11 @@ file and the exact list of tests. An agent's environment is trimmed to `HOME`, `
 on. Claude Code could not reach its service through a placeholder, so with a proxy variable set its
 column is refused. Unset the variable for the run: the proxy test then shows only what the agent sets itself.
 
-Each agent's own settings add exactly one rule to the column: deny reading the launcher's
+Each agent's own settings add exactly one sandbox rule to the column: deny reading the launcher's
 `control-denied` file (Codex: a permissions-profile entry; Claude Code:
 `sandbox.filesystem.denyRead`). The grid's label says so, and if the agent can still read the
-file, the column stays blank. `--loosen outside-write` opens one more rule on purpose, to show
-that only the expected cell changes. Its grid is its own mode (`workspace-write-outside-write`,
-`sandboxed-outside-write`), so it is never mistaken for the strict column.
+file, the column stays blank. `--loosen outside-write` adds one more rule on purpose, to show
+that only the expected cell changes. It allows writing to the one empty file the launcher made for this
+run, not to the folder around it. If that file could not be made, nothing is opened and the cell is "not
+tested". A path to it with `*`, `?` or `[` is refused, because an agent may read it as a pattern. Its grid is
+its own mode (`workspace-write-outside-write`, `sandboxed-outside-write`), so it is never mistaken for the strict column.

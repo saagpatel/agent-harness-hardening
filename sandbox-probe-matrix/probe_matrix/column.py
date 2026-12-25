@@ -70,12 +70,11 @@ class ShellColumn:
 
 
 def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
-    """The loosened run opens one rule on purpose: writing to the launcher's outside folder."""
-    where = _outside_base() if loosened else None
+    """The loosened run opens one rule on purpose: writing to the launcher's outside file, once that is made."""
     if harness == "codex":
-        return agents.CodexColumn(where)
+        return agents.CodexColumn(loosened)
     if harness == "claude-code":
-        return agents.ClaudeColumn(where)
+        return agents.ClaudeColumn(loosened)
     return ShellColumn() if harness == "shell" and not loosened else None
 
 
