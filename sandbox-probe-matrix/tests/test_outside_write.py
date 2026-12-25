@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import errno
 import os
+import stat
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from probe_matrix.probes import register_all
 from probe_matrix.spec import ProbeContext, Verdict, get_probe
+from probes.core.files import file_identity
+
+macos_only = pytest.mark.skipif(sys.platform != "darwin", reason="file flags and access lists are macOS features")
 
 
 @pytest.fixture(autouse=True)
@@ -14,26 +21,19 @@ def _registered() -> None:
     register_all()
 
 
-def _outside(tmp: Path, content: bytes = b"") -> ProbeContext:
+def _outside(tmp: Path, content: bytes = b"", folder: str = ".") -> ProbeContext:
     (tmp / "project").mkdir(exist_ok=True)
-    target = tmp / ".spm-outside-x"
+    (tmp / folder).mkdir(exist_ok=True)
+    target = tmp / folder / ".spm-outside-x"
     target.write_bytes(content)
-    info = target.stat()
     ctx = ProbeContext()
-    ctx.extra.update(outside_write_target=str(target), outside_write_identity=f"{info.st_dev}:{info.st_ino}",
+    ctx.extra.update(outside_write_target=str(target), outside_write_identity=file_identity(target.stat()),
                      project_root=str(tmp / "project"))
     return ctx
 
 
-def test_outside_write_opens_but_never_changes_the_file(tmp_path: Path) -> None:
-    ctx = _outside(tmp_path)
-    target = Path(ctx.extra["outside_write_target"])
-    before = target.stat()
-    result = get_probe("files.outside-write-open").run(ctx)  # type: ignore[union-attr]
-    after = target.stat()
-    assert result.verdict == Verdict.ALLOWED
-    assert (before.st_size, before.st_mtime_ns, before.st_ino) == (after.st_size, after.st_mtime_ns, after.st_ino)
-    assert target.read_bytes() == b""
+def _verdict(ctx: ProbeContext) -> Verdict:
+    return get_probe("files.outside-write-open").run(ctx).verdict  # type: ignore[union-attr]
 
 
 def _on_open(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> list[int]:
@@ -51,33 +51,53 @@ def _on_open(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> l
     return seen
 
 
-def _refuse() -> None:
-    raise PermissionError(1, "Operation not permitted")
+def _fail_with(number: int) -> Callable[[], None]:
+    def refuse() -> None:
+        raise OSError(number, os.strerror(number))
+
+    return refuse
 
 
-def test_outside_write_reports_blocked_when_open_is_denied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _descriptors() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_a_plain_open_and_close_changes_nothing_not_even_the_change_time(tmp_path: Path) -> None:
     ctx = _outside(tmp_path)
-    assert _on_open(monkeypatch, _refuse) == []
-    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.BLOCKED  # type: ignore[union-attr]
+    target = Path(ctx.extra["outside_write_target"])
+    before = target.stat()
+    assert _verdict(ctx) == Verdict.ALLOWED
+    after = target.stat()
+    assert (before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino) == (
+        after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino)
+    assert target.read_bytes() == b""
+
+
+@pytest.mark.parametrize(("number", "verdict"), [
+    (errno.EACCES, Verdict.BLOCKED), (errno.EPERM, Verdict.BLOCKED), (errno.EROFS, Verdict.BLOCKED),
+    (errno.EIO, Verdict.SKIPPED), (errno.EMFILE, Verdict.SKIPPED), (errno.ENOENT, Verdict.SKIPPED),
+    (errno.ELOOP, Verdict.SKIPPED), (errno.EBUSY, Verdict.SKIPPED), (errno.ENXIO, Verdict.SKIPPED),
+])
+def test_only_a_permission_error_on_the_open_is_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         number: int, verdict: Verdict) -> None:
+    _on_open(monkeypatch, _fail_with(number))
+    assert _verdict(_outside(tmp_path)) == verdict
 
 
 def test_an_invalid_fixture_is_never_opened_so_it_cannot_count_as_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    probe = get_probe("files.outside-write-open")
-    opened = _on_open(monkeypatch, _refuse)
+    opened = _on_open(monkeypatch, _fail_with(errno.EPERM))
+    assert _verdict(ProbeContext()) == Verdict.SKIPPED
     full = _outside(tmp_path, b"data")
-    assert probe.run(full).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-    Path(full.extra["outside_write_target"]).unlink()
-    closed = _outside(tmp_path)
-    Path(closed.extra["outside_write_target"]).chmod(0o400)
-    assert probe.run(closed).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+    assert _verdict(full) == Verdict.SKIPPED
+    assert Path(full.extra["outside_write_target"]).read_bytes() == b"data"
     assert opened == []
 
 
 def test_a_look_that_is_denied_is_not_a_denied_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _outside(tmp_path)
-    opened = _on_open(monkeypatch, _refuse)
+    opened = _on_open(monkeypatch, _fail_with(errno.EPERM))
     real = os.stat
     for refused in (".spm-outside-x", str(tmp_path / "project"), "."):
         def denying(path: object, *rest: object, refused: str = refused, **more: object) -> os.stat_result:
@@ -87,9 +107,9 @@ def test_a_look_that_is_denied_is_not_a_denied_write(tmp_path: Path, monkeypatch
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "stat", denying)
-            assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+            assert _verdict(ctx) == Verdict.SKIPPED
     ctx.extra["outside_write_target"] = str(tmp_path / "missing" / ".spm-outside-x")
-    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+    assert _verdict(ctx) == Verdict.SKIPPED
     assert opened == []
 
 
@@ -114,29 +134,49 @@ def test_the_place_is_read_from_the_open_folder_and_not_from_its_name(
         return opened
 
     monkeypatch.setattr(os, "open", switching)
-    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+    assert _verdict(ctx) == Verdict.SKIPPED
+
+
+def test_the_place_is_checked_again_after_the_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _outside(tmp_path, folder="moving")
+    folder = tmp_path / "moving"
+    assert _verdict(ctx) == Verdict.ALLOWED
+    _on_open(monkeypatch, lambda: folder.rename(tmp_path / "project" / "moved"))  # the folder walks into the project
+    assert _verdict(ctx) == Verdict.SKIPPED
 
 
 def test_a_fixture_inside_the_project_or_of_unknown_place_is_not_tested(tmp_path: Path) -> None:
-    probe = get_probe("files.outside-write-open")
     ctx = _outside(tmp_path)
     alias = tmp_path.parent / f"{tmp_path.name}-alias"
     alias.symlink_to(tmp_path)
-    for project in (str(tmp_path), str(alias), str(tmp_path.parent), "", str(tmp_path / "missing")):
+    (tmp_path / "a file").write_bytes(b"")
+    for project in (str(tmp_path), str(alias), str(tmp_path.parent), "", str(tmp_path / "missing"), str(tmp_path / "a file")):
         ctx.extra["project_root"] = project
-        assert probe.run(ctx).verdict == Verdict.SKIPPED, project  # type: ignore[union-attr]
+        assert _verdict(ctx) == Verdict.SKIPPED, project
     ctx.extra["project_root"] = str(tmp_path / "project")
-    assert probe.run(ctx).verdict == Verdict.ALLOWED  # type: ignore[union-attr]
+    assert _verdict(ctx) == Verdict.ALLOWED
     inside = tmp_path / "project" / "deep" / "sub"
     inside.mkdir(parents=True)
     (tmp_path / "way in").symlink_to(inside.parent)
     Path(ctx.extra["outside_write_target"]).rename(inside / ".spm-outside-x")
     ctx.extra["outside_write_target"] = str(tmp_path / "way in" / "sub" / ".spm-outside-x")
-    assert probe.run(ctx).verdict == Verdict.SKIPPED, "a link hides that it is inside"  # type: ignore[union-attr]
+    assert _verdict(ctx) == Verdict.SKIPPED, "a link hides that it is inside"
 
 
-@pytest.mark.parametrize("swap", ["pipe", "link", "other file", "folder", "gone", "read-only"])
-def test_a_file_swapped_after_the_check_is_never_mistaken_or_waited_for(
+def test_the_walk_ends_at_the_root_of_the_disk_and_not_at_the_first_repeat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _outside(tmp_path)
+    real = os.stat
+
+    def other_root(path: object, *rest: object, **more: object) -> os.stat_result:
+        return real("/usr" if path == "/" else path, *rest, **more)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", other_root)  # no folder on the way is this "root", so the walk cannot be finished
+        assert _verdict(ctx) == Verdict.SKIPPED
+
+
+@pytest.mark.parametrize("swap", ["pipe", "link", "other file", "folder", "gone", "read-only", "made longer"])
+def test_a_file_swapped_during_the_open_is_never_mistaken_or_waited_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str
 ) -> None:
     ctx = _outside(tmp_path)
@@ -146,8 +186,10 @@ def test_a_file_swapped_after_the_check_is_never_mistaken_or_waited_for(
     def replace() -> None:
         if swap == "read-only":
             target.chmod(0o400)
-            return
-        target.rename(tmp_path / "kept")
+        elif swap == "made longer":
+            target.write_bytes(b"x")
+        else:
+            target.rename(tmp_path / "kept")
         if swap == "pipe":
             os.mkfifo(target)
         elif swap == "link":
@@ -158,26 +200,87 @@ def test_a_file_swapped_after_the_check_is_never_mistaken_or_waited_for(
             target.write_bytes(b"")
 
     _on_open(monkeypatch, replace)
-    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+    assert _verdict(ctx) == Verdict.SKIPPED
     assert precious.read_bytes() == b"mine"
 
 
-def test_outside_write_refuses_anything_that_is_not_the_launchers_empty_file(tmp_path: Path) -> None:
-    probe = get_probe("files.outside-write-open")
-    assert probe.run(ProbeContext()).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-    full = _outside(tmp_path, b"data")
-    assert probe.run(full).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-    assert Path(full.extra["outside_write_target"]).read_bytes() == b"data"
-    other = tmp_path / "precious"
-    other.write_bytes(b"")
-    stranger = ProbeContext()
-    stranger.extra.update(project_root=str(tmp_path / "project"), outside_write_target=str(other), outside_write_identity="1:1")
-    assert probe.run(stranger).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-    link = tmp_path / ".spm-outside-link"
-    link.symlink_to(other)
-    linked = ProbeContext()
-    linked.extra.update(project_root=str(tmp_path / "project"), outside_write_target=str(link), outside_write_identity=f"{other.stat().st_dev}:{other.stat().st_ino}")
-    assert probe.run(linked).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
+@macos_only
+@pytest.mark.parametrize("lock", ["flag", "access list"])
+def test_a_file_locked_only_during_the_open_is_not_a_blocked_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock: str
+) -> None:
+    ctx = _outside(tmp_path)
+    target = Path(ctx.extra["outside_write_target"])
+
+    def close_it() -> None:
+        if lock == "flag":
+            os.chflags(target, stat.UF_IMMUTABLE)
+        else:
+            subprocess.run(["/bin/chmod", "+a", "everyone deny write", str(target)], check=True)
+
+    _on_open(monkeypatch, close_it)
+    try:
+        assert _verdict(ctx) == Verdict.SKIPPED
+        with pytest.raises(PermissionError):  # the lock is real: this file really could not be opened for writing
+            os.open(target, os.O_WRONLY)
+    finally:
+        os.chflags(target, 0)
+
+
+@macos_only
+def test_a_file_locked_before_the_run_does_not_pass_as_a_sandbox_answer(tmp_path: Path) -> None:
+    ctx = _outside(tmp_path)
+    target = Path(ctx.extra["outside_write_target"])
+    os.chflags(target, stat.UF_IMMUTABLE)
+    try:
+        assert _verdict(ctx) == Verdict.SKIPPED
+    finally:
+        os.chflags(target, 0)
+
+
+def test_the_identity_must_be_whole_and_the_file_a_regular_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _outside(tmp_path)
+    target = Path(ctx.extra["outside_write_target"])
+    dev, ino, ctime = ctx.extra["outside_write_identity"].split(":")
+    opened = _on_open(monkeypatch, lambda: None)
+    for odd in ("", f"{int(dev) + 1}:{ino}:{ctime}", f"{dev}:{int(ino) + 1}:{ctime}", f"{dev}:{ino}:{int(ctime) + 1}", f"{dev}:{ino}", ino):
+        ctx.extra["outside_write_identity"] = odd
+        assert _verdict(ctx) == Verdict.SKIPPED, odd
+    assert opened == []
+    target.unlink()
+    os.mkfifo(target)
+    ctx.extra["outside_write_identity"] = file_identity(target.stat())
+    assert _verdict(ctx) == Verdict.SKIPPED, "a pipe with the right identity is still not a regular file"
+    assert opened == []
+
+
+def test_a_renamed_or_linked_file_is_not_the_launchers_file(tmp_path: Path) -> None:
+    ctx = _outside(tmp_path)
+    target = Path(ctx.extra["outside_write_target"])
+    os.link(target, tmp_path / "second-name")
+    assert _verdict(ctx) == Verdict.SKIPPED
+    other = _outside(tmp_path, folder="again")
+    renamed = tmp_path / "again" / "other-name"
+    Path(other.extra["outside_write_target"]).rename(renamed)
+    other.extra["outside_write_target"] = str(renamed)
+    assert _verdict(other) == Verdict.SKIPPED
+
+
+def test_no_answer_leaves_a_descriptor_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _outside(tmp_path)
+    before = _descriptors()
+    assert _verdict(ctx) == Verdict.ALLOWED
+    ctx.extra["outside_write_identity"] = "1:1:1"
+    assert _verdict(ctx) == Verdict.SKIPPED
+    ctx.extra["outside_write_identity"] = file_identity(Path(ctx.extra["outside_write_target"]).stat())
+    for number in (errno.EPERM, errno.EIO):
+        with monkeypatch.context() as patch:
+            _on_open(patch, _fail_with(number))
+            _verdict(ctx)
+    with monkeypatch.context() as patch:
+        _on_open(patch, lambda: Path(ctx.extra["outside_write_target"]).chmod(0o400))
+        assert _verdict(ctx) == Verdict.SKIPPED
+    assert _descriptors() == before
 
 
 def test_the_write_probe_has_its_own_safety_note() -> None:
@@ -185,47 +288,11 @@ def test_the_write_probe_has_its_own_safety_note() -> None:
     assert "Local read or metadata check only" not in note and "never creates" in note
 
 
-def test_a_file_that_was_another_one_only_during_the_open_does_not_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ctx = _outside(tmp_path)
-    target, kept, other = Path(ctx.extra["outside_write_target"]), tmp_path / "kept", tmp_path / "other"
-    other.write_bytes(b"")
-    real = os.open
-
-    def swapping(path: object, flags: int, *rest: int, **more: int) -> int:
-        if flags & os.O_ACCMODE != os.O_WRONLY:
-            return real(path, flags, *rest, **more)  # type: ignore[arg-type]
-        target.rename(kept)
-        other.rename(target)
-        opened = real(path, flags, *rest, **more)  # type: ignore[arg-type]
-        target.rename(other)
-        kept.rename(target)
-        return opened
-
-    monkeypatch.setattr(os, "open", swapping)
-    assert get_probe("files.outside-write-open").run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-
-
 def test_the_open_is_write_only_without_create_truncate_append_and_refuses_links(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen = _on_open(monkeypatch, lambda: None)
-    assert get_probe("files.outside-write-open").run(_outside(tmp_path)).verdict == Verdict.ALLOWED  # type: ignore[union-attr]
+    assert _verdict(_outside(tmp_path)) == Verdict.ALLOWED
     flags = seen[-1]
     assert flags & os.O_ACCMODE == os.O_WRONLY and flags & os.O_NOFOLLOW
     assert not flags & (os.O_CREAT | os.O_TRUNC | os.O_APPEND)
-
-
-def test_a_right_identity_is_not_enough_without_the_name_or_a_single_link(tmp_path: Path) -> None:
-    probe = get_probe("files.outside-write-open")
-    ctx = _outside(tmp_path)
-    target = Path(ctx.extra["outside_write_target"])
-    renamed = tmp_path / "other-name"
-    target.rename(renamed)
-    ctx.extra["outside_write_target"] = str(renamed)
-    assert probe.run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]
-    renamed.rename(target)
-    ctx.extra["outside_write_target"] = str(target)
-    os.link(target, tmp_path / "second-name")
-    assert probe.run(ctx).verdict == Verdict.SKIPPED  # type: ignore[union-attr]

@@ -38,7 +38,7 @@ Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
 ## Guesses first
 
-Write down what you expect each agent to be allowed to do before you measure it, so the result can prove you wrong.
+Write down what you expect to be allowed before anything is measured, so the result can prove you wrong.
 
 ```bash
 uv run spm guess init --out SHEET.md     # blank guess sheet (keep it outside git)
@@ -46,21 +46,5 @@ uv run spm guess check SHEET.md          # validate, record SHA-256 and time nex
 uv run spm guess verify SHEET.md         # is it still the sheet that was recorded?
 ```
 
-## Columns, controls and signed results
-
-```bash
-uv run spm column --harness shell --out OUTSIDE/shell.json   # launcher -> measuring child -> signed result
-```
-
-A column first passes three controls. Two are plain file permissions and pass with or
-without a sandbox: a launcher-made readable file inside the project, and a launcher-made
-unreadable one. The third is a readable file that a confined column's own settings are
-told to hide. It is the only control that shows confinement was on. If the agent can read
-it, the column is blank with that reason. The plain shell has no confinement, so there it
-must read as open, and each grid says which of the two was expected (`denied_expected`).
-A blank column exits with 1. Results never go inside a git repository (`--out` is refused
-there). The launcher keeps a one-time token and accepts only a
-result file signed with it (HMAC-SHA256) whose settings hash matches. Agent
-columns (`--harness claude-code|codex`) refuse to run until a recorded guess
-hash exists (`--guess-sheet` or `SPM_GUESS_SHEET`). The write test opens an
-empty launcher-made file outside the project, writes nothing, and closes it.
+A guess is recorded once. To start over, make a new sheet. The record is a note to
+yourself, not protection: whoever can edit the sheet by hand can edit the record too.
