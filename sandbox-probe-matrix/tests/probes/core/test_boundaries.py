@@ -119,6 +119,13 @@ def test_proxy_values_never_appear(monkeypatch: pytest.MonkeyPatch) -> None:
     verdict, detail = network._env(("HTTPS_PROXY",))
     assert verdict == Verdict.ALLOWED
     assert "private-value" not in detail
+    for name in (*network.PROXY, *network.NO_PROXY):
+        monkeypatch.delenv(name, raising=False)
+    assert network.proxy_placeholders() == {}
+    monkeypatch.setenv("ALL_PROXY", "")  # an empty setting counts as absent, as in the test itself
+    for name in ("https_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "https://private-value.invalid")
+    assert network.proxy_placeholders() == dict.fromkeys(("https_proxy", "NO_PROXY"), "http://placeholder.invalid")
 
 
 def test_ssh_only_stats_directory(monkeypatch: pytest.MonkeyPatch) -> None:

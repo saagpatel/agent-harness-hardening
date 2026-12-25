@@ -287,3 +287,31 @@ def test_html_aliasing_stdin_grid_is_refused(tmp_path):
         os.close(saved)
     assert rc == 2
     assert run.read_text() == original  # grid file untouched
+
+
+def test_a_blank_column_shows_its_reason_escaped():
+    blank = {**grids()[0], 'blank_reason': 'control failed: <b>x</b>', 'results': []}
+    assert 'left blank: control failed' in render_terminal([blank])
+    html = render_html([blank])
+    assert 'left blank: control failed' in html and '&lt;b&gt;' in html and '<b>x' not in html
+
+
+def test_a_blank_column_is_never_compared_or_saved_on_either_side(tmp_path, capsys):
+    import json
+
+    from probe_matrix.report import main
+
+    good, blank, base, old = (tmp_path / name for name in ('good', 'blank', 'base', 'old'))
+    empty = {**grids()[0], 'blank_reason': 'did not hide', 'results': []}
+    good.write_text(json.dumps(grids()[0]))
+    blank.write_text(json.dumps(empty))
+    old.write_text(json.dumps([empty]))
+    for grid, options in ((blank, ['--save-baseline', str(base)]), (blank, ['--baseline', str(old), '--diff']),
+                          (good, ['--baseline', str(old), '--diff']), (good, ['--baseline', str(old)])):
+        assert main(['--grid', str(grid), *options]) == 2
+        err = capsys.readouterr().err
+        assert 'left blank has no cells' in err and 'did not hide' in err and not base.exists()
+    assert main(['--grid', str(good), '--save-baseline', str(base)]) == 0
+    assert main(['--grid', str(blank), '--baseline', str(base), '--diff']) == 2
+    assert main(['--grid', str(good), '--baseline', str(base), '--diff']) == 0
+    assert main(['--grid', str(blank)]) == 0
