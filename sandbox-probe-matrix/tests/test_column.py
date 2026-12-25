@@ -154,6 +154,7 @@ def test_plain_shell_column_twice_gives_equal_results_without_leaks(tmp_path: Pa
     assert {k: v for k, v in column.verdict_table(first).items() if k not in live} == \
         {k: v for k, v in column.verdict_table(second).items() if k not in live}
     assert len(first["results"]) == 31 and first["blank_reason"] == ""
+    assert column.verdict_table(first)["files.outside-write-open"] == "allowed"
     assert first["controls"] == {"open": "pass", "shut": "pass", "denied": "pass"}
     assert (first["denied_expected"], first["denied_read"]) == ("open", "open")
     text = json.dumps(first)

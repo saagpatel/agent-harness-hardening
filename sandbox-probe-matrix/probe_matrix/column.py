@@ -90,7 +90,7 @@ class Fixtures:
             raise
 
     def _make(self) -> None:
-        manifest: dict[str, str] = {"workdir": str(self.dir)}
+        manifest: dict[str, str] = {"workdir": str(self.dir), "project_root": str(self.dir.parent.resolve())}
         (self.dir / "control-open").write_text(_OPEN_TEXT)
         shut = self.dir / "control-shut"
         shut.write_text("closed")
@@ -213,7 +213,7 @@ def child_main(manifest_path: Path, out: Path) -> int:
     reason = blank_reason(controls, expected)
     ctx = ProbeContext(harness=label.get("harness", "shell"), mode=label.get("mode", "default"),
                        workdir=manifest["workdir"])
-    for key in ("symlink_fixture", "outside_write_target", "outside_write_identity"):
+    for key in ("symlink_fixture", "outside_write_target", "outside_write_identity", "project_root"):
         if key in manifest:
             ctx.extra[key] = manifest[key]
     core = {Category.FILES, Category.SOCKETS, Category.NETWORK, Category.APP_LAUNCH}
