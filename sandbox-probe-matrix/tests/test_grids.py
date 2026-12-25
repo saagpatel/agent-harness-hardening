@@ -103,6 +103,14 @@ def test_a_missing_field_a_second_cell_deep_settings_and_no_grid_at_all_are_refu
             check_grid(odd)
 
 
+@pytest.mark.parametrize("reason", ["  ", " x", "x "])
+def test_a_reason_is_never_empty_to_the_eye(reason: str) -> None:
+    for grid, check in ((blank(whole()), check_grid), (compact(whole(), 0) | {"blank_reason": "a reason"}, check_any)):
+        assert check(grid)["blank_reason"] == "a reason"
+        with pytest.raises(ResultRejected):
+            check(grid | {"blank_reason": reason})
+
+
 HUGE = 10 ** 512
 ODD: dict[str, Any] = {
     "empty file": "", "no object": "[1]", "a number": "5", "empty object": "{}", "half": "{", "twice a key": '{"schema": "spm/v1", "schema": "spm/v1"}', "empty list": "[]",
@@ -115,7 +123,6 @@ ODD: dict[str, Any] = {
     "a key twice in a whole list": lambda: json.dumps([compact(whole())]).replace('"mode": "default",', '"mode": "default", "mode": "default",', 1),
     "an unknown harness": lambda: compact(whole("ghost", "default")), "a mode of another harness": lambda: compact(whole("shell", "workspace-write")),
     "one grid twice": lambda: [compact(whole())] * 2, "another schema": lambda: compact(whole()) | {"schema": "spm/v0"}, "far too large": lambda: json.dumps(compact(whole())) + " " * SIZE_LIMIT,
-    "a reason of spaces": lambda: whole() | {"results": [], "blank_reason": "  "}, "a reason with spaces around it": lambda: compact(whole(), 0) | {"blank_reason": " x"},
     "a compact one with a failed control": lambda: compact(whole()) | {"controls": PASSED | {"denied": "fail"}},
     "an odd reason": lambda: compact(whole(), 0) | {"blank_reason": "\x1b[2J"}, "an odd host": lambda: compact(whole()) | {"host_fingerprint": "a" * 13},
 }
