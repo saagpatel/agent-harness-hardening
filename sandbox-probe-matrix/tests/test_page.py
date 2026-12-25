@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,6 +30,42 @@ def test_the_page_lists_wrong_guesses_and_leaves_failed_columns_blank() -> None:
     assert "left blank: a control failed" in html and "<small>not run</small>" not in html
     alone = page.render([_grid("shell"), _grid("codex", "a control failed")], guesses)
     assert "<small>not run</small>" in alone and "on purpose" not in alone  # no agent column, so nothing to prove
+
+
+def test_no_idea_is_no_guess_and_a_test_that_failed_is_no_closed_door() -> None:
+    grid = _grid("codex", files_hosts_read="error", files_ssh_mode="blocked")
+    some = {t: ["o", "o", "?" if t == "files.ssh-mode" else "x" if t == "files.hosts-read" else "o"] for t in guess.sheet_ids()}
+    html = page.render([grid], some)
+    assert "29 of 29 guesses were right." in html and "<li>" not in html
+    assert '<span class="not">not tested</span><small>you said blocked</small>' in html
+    assert "You had no idea for every door" in page.render([grid], {t: ["?"] * 3 for t in guess.sheet_ids()})
+
+
+def test_a_folder_that_the_user_set_for_the_write_test_is_named(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    usual, own = (_grid("codex", files_outside_write_open=word) | {"host_fingerprint": "a" * 12, "settings": {"outside_folder": folder}}
+                  for word, folder in (("blocked", "the usual one"), ("allowed", "set by the user")))
+    guesses = {t: ["o", "o", "o"] for t in guess.sheet_ids()}
+    assert "folder of the write test set by you" in page.render([own], guesses) and "set by you" not in page.render([usual], guesses)
+    for name, grid in (("a", usual), ("b", own)):
+        (tmp_path / name).write_text(json.dumps(grid))
+    assert main(["changed", str(tmp_path / "a"), str(tmp_path / "b")]) == 1
+    assert capsys.readouterr().out == "different settings: outside_folder\nfiles.outside-write-open: blocked then allowed\n"
+
+
+def test_an_output_that_cannot_show_a_sign_or_that_nobody_reads(tmp_path: Path, sheet: Path) -> None:
+    for name, version in (("a", "v 1"), ("b", "v\u2192 2")):
+        (tmp_path / name).write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a" * 12, "version": version}))
+    command = [sys.executable, "-m", "probe_matrix"]
+    done = subprocess.run([*command, "changed", str(tmp_path / "a"), str(tmp_path / "b")], capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"})
+    assert (done.returncode, done.stderr) == (0, b"") and b"then v\\u2192 2" in done.stdout
+    page_ = [*command, "page", str(_measured(tmp_path, "g.json")), "--guess-sheet", str(sheet), "--out", str(tmp_path / "p.html")]
+    for args, code in ((["changed", str(tmp_path / "a"), str(tmp_path / "a")], 2), (page_[3:], 0)):
+        reader, writer = os.pipe()
+        os.close(reader)
+        done = subprocess.run([*command, *args], stdout=writer, stderr=subprocess.PIPE)
+        os.close(writer)
+        assert done.returncode == code and b"Traceback" not in done.stderr and b"Exception" not in done.stderr
+    assert (tmp_path / "p.html").read_text().endswith("</html>\n")
 
 
 def test_one_blanket_guess_is_named_as_one_guess() -> None:
@@ -64,7 +103,7 @@ def _page(tmp_path: Path, sheet: Path, *grids: Path, out: str = "p.html") -> int
     return main(["page", *map(str, grids), "--guess-sheet", str(sheet), "--out", str(tmp_path / out)])
 
 
-def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_without_the_recorded_sheet(
+def test_the_page_refuses_two_grids_for_one_harness_another_computer_and_a_grid_without_the_recorded_sheet(
     tmp_path: Path, sheet: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     strict, again = _measured(tmp_path, "a.json"), _measured(tmp_path, "b.json")
@@ -78,7 +117,7 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
         ((_measured(tmp_path, "t.json", denied_read=[], denied_expected={}),), "shape"),
         ((_measured(tmp_path, "c.json", controls=PASSED | {"shut": "fail"}),), "controls passed"),
         ((_measured(tmp_path, "m.json", controls=None),), "shape"),
-        ((_measured(tmp_path, "e.json", host_fingerprint="0" * 12),), "another Mac"),
+        ((_measured(tmp_path, "e.json", host_fingerprint="0" * 12),), "another computer"),
         ((_measured(tmp_path, "h.json", sha="0" * 64),), "recorded guess sheet"),
         ((_measured(tmp_path, "n.json", guess_sha256=None),), "shape"),
         ((_measured(tmp_path, "s.json", results=_rows()[1:]),), "exactly the expected list"),

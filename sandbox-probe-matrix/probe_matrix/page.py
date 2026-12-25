@@ -40,6 +40,8 @@ def _head(name: str, grid: dict[str, Any] | None) -> str:
         note = f"left blank: {grid['blank_reason']}"
     else:
         note = f"{'version unknown' if grid['version'] == 'unknown' else grid['version']}, {grid['mode']}"
+        if grid["settings"].get("outside_folder") == "set by the user":
+            note += ", folder of the write test set by you"  # in a folder for temporary files that test says nothing
     return f"<th>{escape(name)}<small>{escape(note)}</small></th>"
 
 
@@ -73,7 +75,9 @@ def render(grids: list[dict[str, Any]], guesses: dict[str, list[str]]) -> str:
     misses = "".join(f"<li>{escape(plain)}. You said {said}, it was {was} in: {escape(', '.join(where))}.</li>"
                      for (plain, said, was), where in wrong.items())
     score = f"{right} of {judged} guesses were right." if judged else "No guess could be checked yet."
-    if blanket and judged:
+    if blanket == "no idea":
+        score = "You had no idea for every door, so there is no guess to check."
+    elif blanket and judged:
         score = f"One guess for every door: {blanket}. It was right for {right} of the {judged} that gave an answer."
     agents = [name for name, column in zip(ORDER, found, strict=True) if column and name != "shell"]
     proof = ("<p>To prove that each agent's sandbox was on, its settings hid one made-up file on purpose. Had the agent been able to "
@@ -81,7 +85,7 @@ def render(grids: list[dict[str, Any]], guesses: dict[str, list[str]]) -> str:
     return (
         '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>Which doors can the agents open?</title><style>{STYLE}</style><main><h1>Which doors can the agents open?</h1>"
-        "<p>Measured on this Mac by a program that each column's shell or agent started, with the guesses written down first. Open means the door could be used. "
+        "<p>Measured on this computer by a program that each column's shell or agent started, with the guesses written down first. Open means the door could be used. "
         "Blocked means it could not, this time and with these settings. It is no promise that it always holds. "
         "Not tested means there was no clear answer, mostly because nothing was behind the door, such as a service that is not running.</p>"
         f"{proof}<h2>{escape(score)}</h2>{''.join(sections)}"

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from probe_matrix import agents, guess, outer, page
+from probe_matrix.files import say
 from probe_matrix.grids import check_grid, controls_are_whole, load_json, read_json
 from probe_matrix.process import STOPS, finished, run_in_own_group
 from probe_matrix.runner import COLUMN_MODES, ShellAdapter, _run
@@ -360,8 +361,13 @@ def load_grid(path: Path) -> dict[str, Any]:
         raise guess.GuessError("a grid file cannot be read or is not JSON") from exc
 
 
+def _tell(text: str) -> None:
+    """Print a line. A sign that a terminal may not know is written as its number, and a failure is an OSError here."""
+    say(text.encode("ascii", "backslashreplace").decode() + "\n", sys.stdout)
+
+
 def _comparable(first: dict[str, Any], second: dict[str, Any]) -> None:
-    """Two runs of one column on one Mac, both with answers. A harness has one mode for columns, and its loosened run, which may
+    """Two runs of one column on one computer, both with answers. A harness has one mode for columns, and its loosened run, which may
     be compared to the strict one. `check_grid` has refused every other mode."""
     for grid in (first, second):
         if grid["blank_reason"] or not grid["results"]:
@@ -376,18 +382,21 @@ def _changed(first: Path, second: Path) -> int:
     _comparable(before, after)
     one, two = verdict_table(before), verdict_table(after)
     if "unknown" in (before["version"], after["version"]):
-        print("the version of a run is unknown, so these may be different programs")
+        _tell("the version of a run is unknown, so these may be different programs")
     elif before["version"] != after["version"]:
-        print(f"different versions: {before['version']} then {after['version']}")
+        _tell(f"different versions: {before['version']} then {after['version']}")
+    ours, theirs = before["settings"], after["settings"]
+    if other := sorted(key for key in ours.keys() | theirs.keys() if ours.get(key) != theirs.get(key)):
+        _tell(f"different settings: {', '.join(other)}")
     cells = [t for t in one if one[t] != two[t]]
-    print("\n".join(f"{t}: {one[t]} then {two[t]}" for t in cells) or "no cell changed")
+    _tell("\n".join(f"{t}: {one[t]} then {two[t]}" for t in cells) or "no cell changed")
     return 1 if cells else 0
 
 
 def _page(parsed: argparse.Namespace) -> int:
-    """The page says 'on this Mac' and 'guesses written down first': refuse grids that would make that untrue."""
+    """The page says 'on this computer' and 'guesses written down first': refuse grids that would make that untrue."""
     if guess.inside_git(parsed.out):
-        raise guess.GuessError("keep the page outside any git repository: it shows this Mac's results")
+        raise guess.GuessError("keep the page outside any git repository: it shows this computer's results")
     recorded = guess.require_recorded_guess(parsed.guess_sheet)
     sheet = parsed.guess_sheet.read_bytes()  # read once more, so it must still be the recorded one
     if hashlib.sha256(sheet).hexdigest() != recorded:
@@ -397,15 +406,14 @@ def _page(parsed: argparse.Namespace) -> int:
         if grid.get("guess_sha256") != recorded:
             raise guess.GuessError("a grid was not measured with the recorded guess sheet: measure it again with --guess-sheet")
         if grid["host_fingerprint"] != host_fingerprint():
-            raise guess.GuessError("a grid was measured on another Mac: the page says it shows this one")
+            raise guess.GuessError("a grid was measured on another computer: the page says it shows this one")
         if grid["mode"] != page.MODES[grid["harness"]]:
             raise guess.GuessError("a grid is from another mode, such as a loosened run: the page shows the strict columns only")
-        if not grid["blank_reason"] and sorted(r["probe_id"] for r in grid["results"]) != guess.expected_ids():
-            raise guess.GuessError("a grid does not hold exactly the expected list of tests")
     html = page.render(grids, guess.validate(sheet.decode("utf-8", "replace")))
     with _new_file(parsed.out) as handle:
         handle.write(html)
-    print(f"wrote {parsed.out}")
+    with suppress(OSError):  # the page is there, also when nobody reads this
+        _tell(f"wrote {parsed.out}")
     return 0
 
 
@@ -483,14 +491,14 @@ def main(args: Sequence[str]) -> int:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     except (ResultRejected, UnsafeEnvironment, HostIdentityUnavailable) as exc:
-        print(f"column failed: {exc}", file=sys.stderr)
+        print(f"{parsed.command} failed: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("column stopped", file=sys.stderr)
+        print(f"{parsed.command} stopped", file=sys.stderr)
         return 128 + signal.SIGINT
     except subprocess.TimeoutExpired:
-        print("column failed: the run took too long and was stopped", file=sys.stderr)
+        print(f"{parsed.command} failed: the run took too long and was stopped", file=sys.stderr)
         return 2
     except OSError:
-        print("column failed: a file or folder could not be made, read or written", file=sys.stderr)
+        print(f"{parsed.command} failed: a file or folder could not be made, read or written", file=sys.stderr)
         return 2
