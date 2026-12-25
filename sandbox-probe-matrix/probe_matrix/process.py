@@ -37,8 +37,8 @@ _LOOK = 0.05  # seconds between two looks at the leader, the clock and the stops
 def run_in_own_group(argv: list[str], env: dict[str, str], cwd: str, timeout: float, prompt: bytes | None = None,
                      capture: bool = False) -> tuple[int, bytes]:
     """The leader's exit status and what was printed until it ended, as bytes. Error output is never read. Raises
-    TimeoutExpired, or ResultRejected if more than OUTPUT_LIMIT is printed, or if the group was killed and the leader is
-    still there after END_LIMIT seconds. A kill is sent to the group in every case."""
+    TimeoutExpired, or ResultRejected if more than OUTPUT_LIMIT is printed, or if the group was killed and the leader (on
+    macOS anyone in it) is still there after END_LIMIT seconds. A kill is sent to the group in every case."""
     hear_children()
     said = bytearray()
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
