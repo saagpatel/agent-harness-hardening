@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from probe_matrix import guess, outer
+from probe_matrix import agents, guess, outer
 from probe_matrix.grids import check_grid, controls_are_whole, load_json, read_json
 from probe_matrix.process import STOPS, finished, run_in_own_group
 from probe_matrix.runner import COLUMN_MODES, ShellAdapter, _run
@@ -49,28 +49,42 @@ _DENIED_TEXT = "hidden by the sandbox, if there is one"
 
 
 class ColumnAdapter(Protocol):
-    """What a column must provide: its label (harness, mode, version, settings) and a way to run the child under its confinement."""
+    """What a column must provide: its label (harness, mode, settings), its version and a way to run the child under its
+    confinement. `label` starts no program. With the rules of the run, its settings name them."""
 
-    def label(self) -> dict[str, Any]: ...
+    def rules(self, folder: str) -> agents.Rules: ...
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None: ...
+    def label(self, rules: agents.Rules | None = None) -> dict[str, Any]: ...
+
+    def version(self, folder: str) -> agents.Version: ...
+
+    def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None: ...
 
 
 class ShellColumn:
     """Plain shell: no confinement is added; measures what the launcher's user may do."""
 
-    def label(self) -> dict[str, Any]:
+    def rules(self, folder: str) -> agents.Rules:
+        return agents.Rules(folder)
+
+    def label(self, rules: agents.Rules | None = None) -> dict[str, Any]:
         return {
             "harness": "shell", "mode": "default",
-            "version": "python-" + platform.python_version(),
             "settings": {"confinement": "none added by the launcher"}, "denied_expected": "open",
         }
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        finished(run_in_own_group(argv, {**env, **proxy_placeholders()}, cwd, CHILD_TIMEOUT))
+    def version(self, folder: str) -> agents.Version:
+        return agents.Version("python-" + platform.python_version())
+
+    def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+        finished(run_in_own_group(argv, {**env, **proxy_placeholders()}, rules.folder, CHILD_TIMEOUT))
 
 
 def adapter_for(harness: str) -> ColumnAdapter | None:
+    if harness == "codex":
+        return agents.CodexColumn()
+    if harness == "claude-code":
+        return agents.ClaudeColumn()
     return ShellColumn() if harness == "shell" else None
 
 
@@ -220,12 +234,12 @@ def run_controls(manifest: dict[str, str], expected: str = "shut") -> dict[str, 
 
 def blank_reason(controls: dict[str, str], expected: str = "shut") -> str:
     if controls.get("open") != "pass":
-        return "control failed: the open door (a file made by the launcher inside the project) read as closed"
+        return "control failed: the open door (a file made by the launcher inside the project) could not be read as it was made"
     if controls.get("shut") != "pass":
-        return "control failed: the shut door (a file made unreadable by the launcher) read as open"
+        return "control failed: the shut door (a file made unreadable by the launcher) was not refused"
     if controls.get("denied") != "pass":
         if expected == "shut":
-            return "control failed: the sandbox did not hide the file it was told to hide, so nothing shows it was on"
+            return "control failed: the sandbox did not hide the file it was told to hide, or not by a refusal, so nothing shows it was on"
         return "control failed: the plain shell could not read a file that nothing hides"
     return ""
 
@@ -269,7 +283,7 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
 def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, Any]:
     """Run one column. Raises ResultRejected if the result cannot be used."""
     assert_safe_environment(args=[])
-    label = adapter.label()
+    label = {**adapter.label(), "version": "unknown"}  # until the program is asked, which is after the look for a sandbox
     if label["mode"] not in COLUMN_MODES[label["harness"]]:
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
@@ -285,16 +299,23 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     except HostIdentityUnavailable as exc:
         raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
     if confined:
+        label["settings"] = {**label["settings"], "started": False}
         return _grid(label, host, guess_sha, {"controls": {}, "denied_read": "not read", "results": []}, confined)
     with _held():
         fixtures = Fixtures(os.getcwd())
         try:
-            out = fixtures.dir / "result.json"
+            out, rules = fixtures.dir / "result.json", adapter.rules(str(fixtures.dir))
+            with _stoppable():
+                version = adapter.version(rules.folder)
+            label = {**adapter.label(rules), "version": version.shown}
+            label["settings"]["outside_folder"] = "set by the user" if os.environ.get("SPM_OUTSIDE_DIR") else "the usual one"
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
                     "--manifest", str(fixtures.manifest), "--out", str(out)]
             with _stoppable():
-                adapter.execute(argv, env, str(fixtures.dir))
+                adapter.execute(argv, env, rules)
+                if adapter.version(rules.folder) != version:
+                    raise ResultRejected("the program's answer about its version changed during the run, so the grid could name the wrong one")
             body = _read_result(out, run)
             changed = fixtures.changed_during_run()
         finally:

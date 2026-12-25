@@ -13,7 +13,7 @@ from types import FrameType
 from typing import Any
 
 import pytest
-from probe_matrix import column, guess, outer
+from probe_matrix import agents, column, guess, outer
 from probe_matrix.cli import main
 from probe_matrix.probes import register_all
 from probe_matrix.spec import HostIdentityUnavailable, ProbeResult, ResultRejected, Verdict, get_probe
@@ -41,18 +41,18 @@ class _Stand(column.ShellColumn):
     def __init__(self, expect: str = "open", hide: bool = False, before: Hook | None = None, after: Hook | None = None) -> None:
         self.expect, self.hide, self.before, self.after = expect, hide, before, after
 
-    def label(self) -> dict[str, object]:
+    def label(self, rules: agents.Rules | None = None) -> dict[str, object]:
         agent = {"harness": "codex", "mode": "workspace-write", "denied_expected": "shut"}  # only an agent may claim a sandbox
-        return {**super().label(), **(agent if self.expect == "shut" else {})}
+        return {**super().label(rules), **(agent if self.expect == "shut" else {})}
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        folder = Path(cwd)
+    def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+        folder = Path(rules.folder)
         if self.before:
             self.before(folder)
         if self.hide:
-            hiding.run_hidden(folder / "control-denied", argv, env=env, cwd=cwd, timeout=column.CHILD_TIMEOUT)
+            hiding.run_hidden(folder / "control-denied", argv, env=env, cwd=folder, timeout=column.CHILD_TIMEOUT)
         else:
-            super().execute(argv, env, cwd)
+            super().execute(argv, env, rules)
         if self.after:
             self.after(folder)
 
@@ -91,9 +91,9 @@ def test_controls_pass_for_a_plain_shell_and_blank_the_column_when_wrong(tmp_pat
         assert column.run_controls(manifest, "shut")["denied"] == "pass" and column.denied_read(manifest) == "shut"
         (fx.dir / "control-denied").chmod(0o600)
         (fx.dir / "control-shut").chmod(0o600)  # the shut door is now open: control must fail
-        assert "read as open" in column.blank_reason(column.run_controls(manifest))
+        assert "was not refused" in column.blank_reason(column.run_controls(manifest))
         (fx.dir / "control-open").write_text("something else")  # the open door must hold its text
-        assert "read as closed" in column.blank_reason(column.run_controls(manifest))
+        assert "could not be read" in column.blank_reason(column.run_controls(manifest))
         for name in ("control-open", "control-shut", "control-denied"):  # a missing file is not a refused one
             (fx.dir / name).unlink()
         assert column.run_controls(manifest, "shut") == {"open": "fail", "shut": "fail", "denied": "fail"}
@@ -178,7 +178,7 @@ def test_the_whole_command_inside_a_sandbox_that_allows_everything_is_a_blank_co
     done = subprocess.run(command, capture_output=True, text=True)
     grid = json.loads(done.stdout)
     assert done.returncode == 1 and grid["results"] == [] and "inside a sandbox" in grid["blank_reason"]
-    assert grid["settings"] == {"confinement": "none added by the launcher"}
+    assert (grid["settings"], grid["version"]) == ({"confinement": "none added by the launcher", "started": False}, "unknown")
 
 
 def test_a_stop_gets_through_while_the_launcher_looks_for_a_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,8 +222,8 @@ def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkey
 
 def test_a_child_that_fails_after_a_whole_result_is_refused() -> None:
     class Failing(column.ShellColumn):
-        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-            super().execute(["/bin/sh", "-c", '"$@"; exit 3', "sh", *argv], env, cwd)
+        def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+            super().execute(["/bin/sh", "-c", '"$@"; exit 3', "sh", *argv], env, rules)
 
     with pytest.raises(ResultRejected, match="exit status 3"):
         column.measure(Failing())
@@ -231,8 +231,8 @@ def test_a_child_that_fails_after_a_whole_result_is_refused() -> None:
 
 def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytest.MonkeyPatch) -> None:
     class Slow(column.ShellColumn):
-        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-            super().execute(["/bin/sleep", "20"], env, cwd)
+        def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
+            super().execute(["/bin/sleep", "20"], env, rules)
 
     monkeypatch.setattr(column, "CHILD_TIMEOUT", 0.3)
     with pytest.raises(subprocess.TimeoutExpired):
@@ -244,7 +244,7 @@ def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytes
 
 def test_a_failed_control_leaves_the_column_blank() -> None:
     grid = column.measure(_Stand(before=lambda f: (f / "control-shut").chmod(0o600)))
-    assert grid["results"] == [] and "read as open" in grid["blank_reason"]
+    assert grid["results"] == [] and "was not refused" in grid["blank_reason"]
 
 
 def test_a_column_that_claims_a_sandbox_but_runs_without_one_stays_blank() -> None:
@@ -448,9 +448,9 @@ def test_a_stop_at_any_line_leaves_nothing(
 @pytest.mark.parametrize("number", column.STOPS)
 def test_a_stop_gets_through_while_the_child_runs_and_the_old_handlers_come_back(number: int) -> None:
     class Slow(column.ShellColumn):
-        def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
+        def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
             stop = f"sleep 0.3; kill -{number} {os.getpid()}; sleep 20"
-            super().execute(["/bin/sh", "-c", stop], env, cwd)
+            super().execute(["/bin/sh", "-c", stop], env, rules)
 
     def mine(*_: object) -> None:
         raise KeyboardInterrupt
