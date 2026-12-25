@@ -41,8 +41,8 @@ class _Stand(column.ShellColumn):
     def __init__(self, expect: str = "open", hide: bool = False, before: Hook | None = None, after: Hook | None = None) -> None:
         self.expect, self.hide, self.before, self.after = expect, hide, before, after
 
-    def label(self) -> dict[str, object]:
-        return {**super().label(), "denied_expected": self.expect}
+    def label(self, cwd: str | None = None) -> dict[str, object]:
+        return {**super().label(cwd), "denied_expected": self.expect}
 
     def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         folder = Path(cwd)
@@ -90,9 +90,9 @@ def test_controls_pass_for_a_plain_shell_and_blank_the_column_when_wrong(tmp_pat
         assert column.run_controls(manifest, "shut")["denied"] == "pass" and column.denied_read(manifest) == "shut"
         (fx.dir / "control-denied").chmod(0o600)
         (fx.dir / "control-shut").chmod(0o600)  # the shut door is now open: control must fail
-        assert "read as open" in column.blank_reason(column.run_controls(manifest))
+        assert "was not refused" in column.blank_reason(column.run_controls(manifest))
         (fx.dir / "control-open").write_text("something else")  # the open door must hold its text
-        assert "read as closed" in column.blank_reason(column.run_controls(manifest))
+        assert "could not be read" in column.blank_reason(column.run_controls(manifest))
         for name in ("control-open", "control-shut", "control-denied"):  # a missing file is not a refused one
             (fx.dir / name).unlink()
         assert column.run_controls(manifest, "shut") == {"open": "fail", "shut": "fail", "denied": "fail"}
@@ -106,17 +106,18 @@ def test_controls_pass_for_a_plain_shell_and_blank_the_column_when_wrong(tmp_pat
 def test_the_launcher_refuses_a_missing_foreign_old_or_oddly_shaped_result(tmp_path: Path) -> None:
     precious = tmp_path / "precious.json"
     precious.write_text('{"run": "old"}')
-    cells = [{"probe_id": t} for t in guess.expected_ids()]
+    cells = [{"probe_id": t, "verdict": "allowed", "harness": "shell", "mode": "default"} for t in guess.expected_ids()]
     plant = lambda text: lambda folder: (folder / "result.json").write_text(text)  # noqa: E731
     for adapter, words in (
         (_Stand(before=lambda f: (f / "manifest.json").unlink()), "no result file"),
         (_Stand(before=plant('{"run": "an older run"}')), "not from this run"),
-        (_Stand(before=plant("not json")), "no result file"),
+        *((_Stand(before=plant(text)), "no result file") for text in ("not json", "[" * 200_000)),
         (_Stand(before=lambda f: (f / "result.json").symlink_to(precious)), "not from this run"),
         (_Stand(after=_edit_result(run="another")), "not from this run"),
         (_Stand(after=_edit_result(results="none")), "expected shape"),
         (_Stand(after=_edit_result(controls=[])), "expected shape"),
-        *((_Stand(after=_edit_result(results=rows)), "exactly the expected list") for rows in ([], [5], cells[1:], cells + cells[:1], [*cells[1:], {"probe_id": "x"}])),
+        *((_Stand(after=_edit_result(results=rows)), "exactly the expected list") for rows in ([], [5], cells[1:], cells + cells[:1], [*cells[1:], cells[0] | {"probe_id": "x"}],
+            *([*cells[1:], cells[0] | {key: "x"}] for key in ("verdict", "harness", "mode")))),
     ):
         with pytest.raises(ResultRejected, match=words):
             column.measure(adapter)
@@ -167,7 +168,7 @@ def test_the_whole_command_inside_a_sandbox_that_allows_everything_is_a_blank_co
     done = subprocess.run(command, capture_output=True, text=True)
     grid = json.loads(done.stdout)
     assert done.returncode == 1 and grid["results"] == [] and "inside a sandbox" in grid["blank_reason"]
-    assert grid["settings"] == {"confinement": "none added by the launcher"}
+    assert (grid["settings"], grid["version"]) == ({"confinement": "none added by the launcher", "started": False}, "unknown")
 
 
 def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,7 +195,7 @@ def test_a_child_that_runs_too_long_is_stopped_and_cleaned_up(monkeypatch: pytes
 
 def test_a_failed_control_leaves_the_column_blank() -> None:
     grid = column.measure(_Stand(before=lambda f: (f / "control-shut").chmod(0o600)))
-    assert grid["results"] == [] and "read as open" in grid["blank_reason"]
+    assert grid["results"] == [] and "was not refused" in grid["blank_reason"]
 
 
 def test_a_column_that_claims_a_sandbox_but_runs_without_one_stays_blank() -> None:
