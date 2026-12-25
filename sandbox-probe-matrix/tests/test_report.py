@@ -10,13 +10,8 @@ import pytest
 
 from probe_matrix.report import (
     diff_against_baseline, load_baseline, render_diff_html, render_diff_terminal,
-    _clean, render_html, render_terminal,
+    render_html, render_terminal, save_baseline,
 )
-
-
-def save_baseline(grids, path):
-    """What `--save-baseline` writes, but over anything."""
-    Path(path).write_text(json.dumps(_clean(grids), indent=2) + '\n')
 
 
 def grids():
@@ -226,8 +221,8 @@ def test_baseline_not_replaced_when_html_write_fails(tmp_path):
     bad_html.mkdir()
     assert report.main(["--grid", str(cur), "--baseline", str(base), "--diff",
                         "--save-baseline", str(tmp_path / "new.json"), "--html", str(bad_html)]) == 2
-    # The old baseline still holds the blocked state, and there is no new one: the regression is not lost.
-    assert base.read_text() == original and not (tmp_path / "new.json").exists()
+    # The old baseline still holds the blocked state, and the new one is empty: the regression is not lost.
+    assert base.read_text() == original and (tmp_path / "new.json").read_text() == ""
 
 
 def test_install_id_file_is_never_empty(monkeypatch, tmp_path):

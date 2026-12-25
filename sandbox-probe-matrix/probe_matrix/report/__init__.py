@@ -71,7 +71,7 @@ def _clean(grids: list[Grid]) -> list[Grid]:
             raise ValueError('invalid host fingerprint')
         reason = grid.get('blank_reason')
         reason = '' if reason is None else reason
-        if type(grid['results']) is not list or type(reason) is not str or (reason and grid['results']):
+        if type(grid['results']) is not list or type(reason) is not str or (reason and grid['results']) or (reason and not reason.strip()):
             raise ValueError('a grid needs a list of results, or a reason why it was left blank')
         results: list[Grid] = []
         for result in grid['results']:
@@ -90,6 +90,29 @@ def _clean(grids: list[Grid]) -> list[Grid]:
                       'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
                       'blank_reason': ' '.join(reason.split())[:200], 'results': results})
     return clean
+
+
+class Refused(ValueError):
+    """The request itself cannot be done. The text says why."""
+
+
+def _baseline(clean: list[Grid]) -> str:
+    """The text of a baseline, or Refused for grids that a later run could not be compared with."""
+    if any(grid['blank_reason'] for grid in clean):
+        raise Refused('a column left blank has no cells to save')
+    answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
+    if not clean or any(not answers & {row['verdict'] for row in grid['results']} for grid in clean):
+        raise Refused('a baseline needs a grid, and every grid an answer (allowed or blocked), so nothing is saved')
+    if len({grid['host_fingerprint'] for grid in clean}) > 1:
+        raise Refused('the grids are from different machines, and such a baseline could never be compared; nothing is saved')
+    return json.dumps(clean, indent=2, allow_nan=False) + '\n'
+
+
+def save_baseline(grids: list[Grid], path: str | Path) -> None:
+    """Save a new baseline that only you can read. FileExistsError if anything is there."""
+    text = _baseline(_clean(grids))
+    with new_file(path, 0o600) as write:
+        write(text)
 
 
 def load_baseline(path: str | Path) -> list[Grid]:
@@ -218,10 +241,6 @@ def _load_grids(paths: list[str]) -> list[Grid]:
     return grids
 
 
-class Refused(ValueError):
-    """The request itself cannot be done. The text says why."""
-
-
 def _prepare(parsed: argparse.Namespace) -> tuple[str, str, str]:
     """Read and check everything, and give the three outputs: terminal, page, baseline. Nothing is written here."""
     grids = _load_grids(parsed.grid or ['/dev/stdin'])
@@ -237,12 +256,7 @@ def _prepare(parsed: argparse.Namespace) -> tuple[str, str, str]:
         terminal_out, html_out = render_terminal(grids), render_html(grids)
     if parsed.save_baseline is None:
         return terminal_out, html_out, ''
-    answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
-    if not clean or any(not answers & {row['verdict'] for row in grid['results']} for grid in clean):
-        raise Refused('a baseline needs a grid, and every grid an answer (allowed or blocked), so nothing is saved')
-    if len({grid['host_fingerprint'] for grid in clean}) > 1:
-        raise Refused('the grids are from different machines, and such a baseline could never be compared; nothing is saved')
-    return terminal_out, html_out, json.dumps(clean, indent=2, allow_nan=False) + '\n'
+    return terminal_out, html_out, _baseline(clean)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -276,11 +290,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f'report: a grid or baseline cannot be used{why}', file=sys.stderr)
         return 2
 
-    # Both files are made before anything is said. The baseline is filled last, and both go again if anything fails, so there
-    # is never a new baseline that would hide an unreported regression. Two names for one place: the second is taken.
+    # Both files are made before anything is said. The baseline is filled last, and both are emptied if anything fails, so
+    # there is never a new baseline that would hide an unreported regression. Two names for one place: the second is taken.
     try:
         with new_file(parsed.save_baseline, 0o600) as save, new_file(parsed.html) as page:
-            say(terminal_out + '\n')
+            say(terminal_out + '\n', sys.stdout)
             page(html_out)
             save(baseline_out)
     except FileExistsError:
@@ -288,6 +302,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except (OSError, UnicodeEncodeError) as exc:
         why = exc.strerror or 'file error' if isinstance(exc, OSError) else 'this terminal or file cannot show a character of it'
-        print(f'report: an output could not be written ({why})', file=sys.stderr)
+        print(f'report: an output could not be written ({why}); a new file it made is empty', file=sys.stderr)
         return 2
     return 0

@@ -7,6 +7,7 @@ import importlib
 import json
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import cast
 
@@ -98,10 +99,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Keep stdout machine-readable when it carries JSON.
             rows = [f"{r.probe_id}\t{r.category.value}\t{r.verdict.value}\t{r.detail}\n" for r in results]
             table = "".join(["PROBE\tCATEGORY\tVERDICT\tDETAIL\n", *rows])
-            say(table if parsed.out is not None else payload)
+            say(table if parsed.out is not None else payload, sys.stdout)
             write(payload)
         if parsed.out is None:
-            sys.stderr.write(table)
+            with suppress(OSError):  # an extra beside the JSON, which is out already
+                say(table, sys.stderr)
     except HostIdentityUnavailable as exc:
         print(f"run failed: {exc}", file=sys.stderr)
         return 2
@@ -113,7 +115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except OSError:
         print(
-            "run failed: local fixture or output unavailable; details suppressed", file=sys.stderr
+            "run failed: local fixture or output unavailable; details suppressed; a new output file is empty", file=sys.stderr
         )
         return 2
     return 0

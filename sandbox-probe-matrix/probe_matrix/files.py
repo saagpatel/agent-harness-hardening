@@ -1,18 +1,18 @@
-"""Put a new file in its place, never over anything that is there.
+"""Put a new file in its place. Nothing that is there is ever replaced, changed or deleted.
 
 The system makes the file only if the name is free: an empty file, a link, a folder, a pipe and a device count as taken. It is
-made before anything is measured or printed, so a place that cannot be used costs nothing, and it is filled at the end. If something fails, it is
-removed, but only while it is still the one made here. Two limits: a program that is killed leaves the file empty or unfinished,
-and between the look at the file and its removal another program could still put its own there.
+made before anything is measured or printed, so a place that cannot be used costs nothing, and it is filled at the end. If
+something fails, the file made here is emptied through its open handle and stays: to delete it by its name could hit a file that
+another program has put there meanwhile. A program that is killed can leave it unfinished.
 """
 
 from __future__ import annotations
 
 import os
-import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import TextIO
 
 NOWHERE = "/dev/null"  # exactly this name may stand for "no file": nothing is written
 
@@ -24,39 +24,34 @@ def new_file(path: str | Path | None, mode: int = 0o666) -> Iterator[Callable[[s
     if path is None or os.fspath(path) == NOWHERE:
         yield lambda text: None
         return
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode), "wb") as handle:
-        made = os.fstat(handle.fileno())
-
-        def ours() -> bool:
-            with suppress(OSError):
-                return os.path.samestat(os.lstat(path), made)
-            return False
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode), "wb", buffering=0) as handle:
 
         def write(text: str) -> None:
-            handle.write(text.encode())
-            handle.flush()
+            left = memoryview(text.encode())
+            while left:
+                left = left[handle.write(left):]
             os.fsync(handle.fileno())
+            if not os.path.samestat(os.lstat(path), os.fstat(handle.fileno())):
+                raise FileNotFoundError(2, "the new file was moved or replaced meanwhile")
 
         try:
             yield write
-            if not ours():
-                raise FileNotFoundError(2, "the new file was moved or replaced meanwhile")
         except BaseException:
-            if ours():
-                os.unlink(path)
+            with suppress(OSError):
+                os.ftruncate(handle.fileno(), 0)
             raise
 
 
-def say(text: str) -> None:
+def say(text: str, stream: TextIO | None) -> None:
     """Print now, so that a failure is an OSError here. Python would try the rest again at its end and complain a second time."""
-    if sys.stdout is None:
+    if stream is None:
         raise OSError(9, "Bad file descriptor")
     try:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        stream.write(text)
+        stream.flush()
     except OSError:
         with suppress(OSError, ValueError):
             nowhere = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(nowhere, sys.stdout.fileno())
+            os.dup2(nowhere, stream.fileno())
             os.close(nowhere)
         raise

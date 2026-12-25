@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from probe_matrix import files, guess
+from probe_matrix import guess
 from probe_matrix.cli import main
 
 
@@ -185,11 +185,11 @@ def test_a_write_that_fails_leaves_nothing(
     sheet = tmp_path / "sheet.md"
     sheet.write_text(filled("o"))
 
-    def fail(*_: object, **__: object) -> None:
+    def fail(*_: object) -> None:
         raise stop
 
     with monkeypatch.context() as patch:
-        patch.setattr(files.os, "fsync", fail)
+        patch.setattr(guess.os, "link", fail)
         for args in (["check", str(sheet)], ["init", "--out", str(tmp_path / "new.md")]):
             if isinstance(stop, OSError):
                 assert main(["guess", *args]) == 1

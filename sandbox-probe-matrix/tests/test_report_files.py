@@ -1,4 +1,4 @@
-"""What `report` and `run` write: whole new files, never over anything, and nothing after a refusal."""
+"""What `report` and `run` write: whole new files, never over anything, and at most empty ones after a failure."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pytest
 from probe_matrix import cli, files, report
 from probe_matrix.cli import main
 
-from .test_report import save_baseline
 
 
 def _grid(verdict: str = "allowed", mode: str = "default", host: str = "a" * 12) -> dict[str, Any]:
@@ -27,9 +26,10 @@ def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     for name, grids in (("g", _grid()), ("dry", _grid("skipped")), ("dry2", _grid("skipped", "other")), ("unsure", _grid("error", "other")), ("far", _grid(mode="other", host="b" * 12)),
                         ("nothing", []), ("odd results", _grid(mode="other") | {"results": {}}), ("two lines", _grid(mode="other") | {"results": [], "blank_reason": "one\ntwo"}),
-                        ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("odd reason", _grid(mode="other") | {"blank_reason": False}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
+                        ("blank with cells", _grid(mode="other") | {"blank_reason": "x"}), ("odd reason", _grid(mode="other") | {"blank_reason": False}),
+                        ("spaces", _grid(mode="other") | {"results": [], "blank_reason": " \t"}), ("other test", [_grid() | {"results": [_grid()["results"][0] | {"probe_id": "files.other"}]}]), ("late", _grid() | {"generated_at": "nan"}), ("list", [_grid()]), ("half", [{"schema": "spm/v1"}]), ("stock", ["laptop"])):
         Path(name).write_text(json.dumps(grids))
-    save_baseline([_grid("blocked")], "base")
+    report.save_baseline([_grid("blocked")], "base")
     Path("note").write_text("mine")
     Path("empty").touch()
     Path("link").symlink_to("g")
@@ -40,6 +40,13 @@ def _place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _all() -> dict[str, tuple[bytes, int, int]]:
     return {str(path): (path.read_bytes() if path.is_file() else b"", path.lstat().st_mode, path.lstat().st_ino) for path in Path.cwd().rglob("*")}
+
+
+def _only_empty(before: dict[str, tuple[bytes, int, int]], *names: str) -> bool:
+    """Everything is as before, but for these new files, which are empty."""
+    after = _all()
+    new = {str(Path(name).absolute()) for name in names}
+    return set(after) - set(before) == new and all(after[name] == before[name] for name in before) and not any(after[name][0] for name in new)
 
 
 COMMANDS = [["report", "--grid", "g", "--html"], ["report", "--grid", "g", "--save-baseline"], ["run", "--dry-run", "--out"]]
@@ -94,7 +101,7 @@ def test_a_file_put_in_the_place_meanwhile_survives(command: list[str], monkeypa
 
 
 @command_
-def test_a_write_that_fails_leaves_nothing(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_write_that_fails_leaves_an_empty_file(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     made = []
 
     def full(*_: object) -> None:
@@ -103,43 +110,49 @@ def test_a_write_that_fails_leaves_nothing(command: list[str], monkeypatch: pyte
 
     before = _all()
     monkeypatch.setattr(files.os, "fsync", full)
-    assert main([*command, "new"]) == 2 and _all() == before and made and made[0] > 0
+    assert main([*command, "new"]) == 2 and _only_empty(before, "new") and made and made[0] > 0
     assert capsys.readouterr().err.count("\n") == 1
 
 
-def test_a_stopped_run_leaves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_stopped_run_leaves_an_empty_file(monkeypatch: pytest.MonkeyPatch) -> None:
     def stopped(*_: object, **__: object) -> None:
-        assert Path("new").stat().st_size == 0
         raise KeyboardInterrupt
 
     before = _all()
     monkeypatch.setattr(cli, "run_cell", stopped)
     with pytest.raises(KeyboardInterrupt):
         main(["run", "--dry-run", "--out", "new"])
-    assert _all() == before
+    assert _only_empty(before, "new")
 
 
-def test_a_failed_page_leaves_no_new_baseline_and_a_failed_baseline_no_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    before, real = _all(), os.fsync
-    for fails in (1, 2):
-        calls = []
+@pytest.mark.parametrize("fails", ["page full", "new full", "page replaced", "new replaced"])
+def test_when_one_of_two_outputs_fails_both_are_empty(fails: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    before, real, calls = _all(), os.fsync, []
+    name, how = fails.split()
 
-        def full(handle: int) -> None:
-            calls.append(handle)
-            if len(calls) == fails:
+    def last(handle: int) -> None:
+        real(handle)
+        calls.append(handle)
+        if len(calls) == ["page", "new"].index(name) + 1:
+            if how == "full":
                 raise OSError(28, "No space left on device")
-            real(handle)
+            Path(name).rename("moved")
+            Path(name).write_text("someone else's")
 
-        with monkeypatch.context() as patch:
-            patch.setattr(files.os, "fsync", full)
-            assert main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"]) == 2
-        assert len(calls) == fails and _all() == before
+    monkeypatch.setattr(files.os, "fsync", last)
+    assert main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"]) == 2
+    if how == "full":
+        assert _only_empty(before, "page", "new")
+    else:
+        assert Path(name).read_text() == "someone else's"
+        assert [Path(other).read_text() for other in ("moved", "new" if name == "page" else "page")] == ["", ""]
 
 
 @pytest.mark.parametrize(("args", "words"), [
     (["--save-baseline", "new", "--html", "new"], "name the same file"), (["--save-baseline", "new", "--html", "./folder/../new"], "name the same file"),
     (["--grid", "nothing"], "empty list"), (["--grid", "odd results"], "list of results"), (["--baseline", "odd results", "--diff"], "list of grids"),
     (["--grid", "two lines", "--save-baseline", "new"], "one two"), (["--grid", "blank with cells"], "list of results"), (["--grid", "odd reason", "--save-baseline", "new"], "list of results"),
+    (["--grid", "spaces", "--baseline", "base", "--diff"], "list of results"),
     (["--diff", "--baseline", "other test"], "no test in common"),
     (["--grid", "dry2", "--save-baseline", "new"], "every grid an answer"),
     (["--grid", "unsure", "--save-baseline", "new"], "every grid an answer"), (["--grid", "far", "--save-baseline", "new"], "different machines"),
@@ -150,7 +163,8 @@ def test_a_refused_report_is_one_line_and_changes_nothing(args: list[str], words
     before = _all()
     extra = [] if "--html" in args else ["--html", "page"]
     done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "g", *args, *extra], capture_output=True, text=True)
-    assert (done.returncode, done.stdout, done.stderr.count("\n")) == (2, "", 1) and words in done.stderr and str(Path.cwd()) not in done.stderr and _all() == before
+    assert (done.returncode, done.stdout, done.stderr.count("\n")) == (2, "", 1) and words in done.stderr and str(Path.cwd()) not in done.stderr
+    assert _only_empty(before, *(["new"] if "same file" in words else []))
 
 
 def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[str]) -> None:
@@ -162,12 +176,12 @@ def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[
 def test_names_that_the_disk_takes_for_one_are_one_place(capsys: pytest.CaptureFixture[str]) -> None:
     folds, before = Path("NOTE").exists(), _all()
     assert main(["report", "--grid", "g", "--html", "new", "--save-baseline", "NEW"]) == (2 if folds else 0)
-    assert not folds or (_all() == before and "name the same file" in capsys.readouterr().err)
+    assert not folds or (_only_empty(before, "NEW") and "name the same file" in capsys.readouterr().err)
 
 
 @pytest.mark.parametrize("closed", ["reader gone", "not open"])
 @command_
-def test_an_output_that_nobody_reads_is_one_line_and_no_new_baseline(command: list[str], closed: str) -> None:
+def test_an_output_that_nobody_reads_is_one_line_and_leaves_an_empty_file(command: list[str], closed: str) -> None:
     before = _all()
     reader, writer = os.pipe()
     os.close(reader)
@@ -176,19 +190,28 @@ def test_an_output_that_nobody_reads_is_one_line_and_no_new_baseline(command: li
         args = ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *args]
     done = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE, text=True)
     os.close(writer)
-    assert (done.returncode, done.stderr.count("\n")) == (2, 1) and _all() == before
+    assert (done.returncode, done.stderr.count("\n")) == (2, 1) and _only_empty(before, "new")
 
 
-def test_a_text_that_the_terminal_cannot_show_is_one_line_and_changes_nothing() -> None:
+def test_a_run_whose_messages_nobody_reads_still_gives_whole_json() -> None:
+    reader, writer = os.pipe()
+    os.close(reader)
+    for ending in (">&-", f">&{writer}"):
+        done = subprocess.run(["/bin/sh", "-c", f'exec "$@" 2{ending}', "sh", sys.executable, "-m", "probe_matrix", "run", "--dry-run"], stdout=subprocess.PIPE, pass_fds=[writer])
+        assert done.returncode == 0 and json.loads(done.stdout)["results"]
+    os.close(writer)
+
+
+def test_a_text_that_the_terminal_cannot_show_is_one_line_and_leaves_an_empty_file() -> None:
     Path("odd").write_text(json.dumps(_grid() | {"blank_reason": "caf\u00e9", "results": []}))
     before = _all()
     done = subprocess.run([sys.executable, "-m", "probe_matrix", "report", "--grid", "odd", "--html", "new"], capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"})
-    assert done.returncode == 2 and b"cannot show" in done.stderr and done.stderr.count(b"\n") == 1 and _all() == before
+    assert done.returncode == 2 and b"cannot show" in done.stderr and done.stderr.count(b"\n") == 1 and _only_empty(before, "new")
 
 
 def test_a_comparison_needs_a_shared_column_from_one_machine(capsys: pytest.CaptureFixture[str]) -> None:
     for grids, words in (([_grid(mode="other")], "in common"), ([_grid(mode="other", host="b" * 12)], "in common"), ([_grid(host="b" * 12)], "cross-host")):
         Path("now").write_text(json.dumps(grids))
         assert main(["report", "--grid", "now", "--baseline", "base", "--diff"]) == 2 and words in capsys.readouterr().err
-    save_baseline([_grid("blocked"), _grid(mode="other", host="b" * 12)], "old")  # an older version saved such a one
+    Path("old").write_text(json.dumps([_grid("blocked"), _grid(mode="other", host="b" * 12)]))  # an older version saved such a one
     assert main(["report", "--grid", "g", "--baseline", "old", "--diff"]) == 0
