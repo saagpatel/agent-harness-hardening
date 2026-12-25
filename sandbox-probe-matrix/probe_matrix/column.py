@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from probe_matrix import agents, guess, outer
+from probe_matrix import agents, guess, outer, page
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
@@ -328,7 +328,67 @@ def _grid(label: dict[str, Any], host: str, guess_sha: str | None, body: dict[st
     }
 
 
+def verdict_table(grid: dict[str, Any]) -> dict[str, str]:
+    """Only the stable part of a run: test id -> verdict. Used to compare two runs."""
+    return {r["probe_id"]: r["verdict"] for r in grid["results"]}
+
+
 # ---- command line -------------------------------------------------------------
+
+def load_grid(path: Path) -> dict[str, Any]:
+    """A grid file as this program writes it, or a refusal in plain words."""
+    try:
+        grid = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise guess.GuessError("a grid file cannot be read or is not JSON") from exc
+    shapes = {"harness": str, "mode": str, "version": str, "host_fingerprint": str, "blank_reason": str, "results": list}
+    if not isinstance(grid, dict) or any(not isinstance(grid.get(key), kind) for key, kind in shapes.items()):
+        raise guess.GuessError("a grid file does not have the shape this program writes")
+    if grid["harness"] not in page.ORDER:
+        raise guess.GuessError("a grid is from a harness this program does not know")
+    if any(not isinstance(r, dict) or not isinstance(r.get("probe_id"), str) or not isinstance(r.get("verdict"), str) for r in grid["results"]):
+        raise guess.GuessError("a grid file has a cell this program did not write")
+    return grid
+
+
+def _comparable(first: dict[str, Any], second: dict[str, Any]) -> None:
+    """Two runs of one column on one Mac, both with answers. The loosened run of a mode may be compared to its strict one."""
+    for grid in (first, second):
+        if grid["blank_reason"] or not grid["results"]:
+            raise guess.GuessError("a blank column has no cells to compare: " + (grid["blank_reason"] or "no results"))
+    for key in ("harness", "host_fingerprint", "mode"):
+        if first[key].removesuffix("-" + agents.LOOSENED) != second[key].removesuffix("-" + agents.LOOSENED):
+            raise guess.GuessError(f"these two runs differ in {key.replace('_', ' ')}, so their cells are not comparable")
+
+
+def _changed(first: Path, second: Path) -> int:
+    before, after = load_grid(first), load_grid(second)
+    _comparable(before, after)
+    one, two = verdict_table(before), verdict_table(after)
+    cells = [t for t in sorted(one | two) if one.get(t) != two.get(t)]
+    print("\n".join(f"{t}: {one.get(t, 'missing')} then {two.get(t, 'missing')}" for t in cells) or "no cell changed")
+    return 1 if cells else 0
+
+
+def _page(parsed: argparse.Namespace) -> int:
+    """The page says 'on this Mac' and 'guesses written down first': refuse grids that would make that untrue."""
+    if guess.inside_git(parsed.out):
+        raise guess.GuessError("keep the page outside any git repository: it shows this Mac's results")
+    recorded = guess.require_recorded_guess(parsed.guess_sheet)
+    grids = [load_grid(p) for p in parsed.grids]
+    for grid in grids:
+        if grid.get("guess_sha256") != recorded:
+            raise guess.GuessError("a grid was not measured with the recorded guess sheet: measure it again with --guess-sheet")
+        if grid["host_fingerprint"] != host_fingerprint():
+            raise guess.GuessError("a grid was measured on another Mac: the page says it shows this one")
+        if not grid["blank_reason"] and sorted(r["probe_id"] for r in grid["results"]) != guess.expected_ids():
+            raise guess.GuessError("a grid does not hold exactly the expected list of tests")
+    html = page.render(grids, guess.validate(parsed.guess_sheet.read_text()))
+    with _new_file(parsed.out) as handle:
+        handle.write(html)
+    print(f"wrote {parsed.out}")
+    return 0
+
 
 @contextmanager
 def _new_file(path: Path) -> Iterator[TextIO]:
@@ -383,6 +443,13 @@ def main(args: Sequence[str]) -> int:
     c.add_argument("--loosen", choices=[agents.LOOSENED], help="open this one rule, to see that only its cell changes")
     c.add_argument("--guess-sheet", type=Path, default=os.environ.get("SPM_GUESS_SHEET") or None)
     c.add_argument("--out", type=Path, help="a new file; an existing one is never overwritten")
+    w = commands.add_parser("page", help="one local page: the columns, your guesses, and the ones that were wrong")
+    w.add_argument("grids", type=Path, nargs="+")
+    w.add_argument("--guess-sheet", type=Path, required=True)
+    w.add_argument("--out", type=Path, required=True, help="a new file; an existing one is never overwritten")
+    d = commands.add_parser("changed", help="list the cells that differ between two runs of one column")
+    d.add_argument("first", type=Path)
+    d.add_argument("second", type=Path)
     k = commands.add_parser("child", help="internal: the measuring process")
     k.add_argument("--manifest", type=Path, required=True)
     k.add_argument("--out", type=Path, required=True)
@@ -390,7 +457,9 @@ def main(args: Sequence[str]) -> int:
     try:
         if parsed.command == "child":
             return child_main(parsed.manifest, parsed.out)
-        return _column(parsed)
+        if parsed.command == "changed":
+            return _changed(parsed.first, parsed.second)
+        return _page(parsed) if parsed.command == "page" else _column(parsed)
     except guess.GuessError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

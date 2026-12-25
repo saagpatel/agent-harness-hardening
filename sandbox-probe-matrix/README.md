@@ -58,6 +58,8 @@ yourself, not protection: whoever can edit the sheet by hand can edit the record
 uv run spm column --harness shell --guess-sheet SHEET.md --out OUTSIDE/shell.json
 uv run spm column --harness codex --guess-sheet SHEET.md --out OUTSIDE/codex.json
 uv run spm column --harness claude-code --guess-sheet SHEET.md --out OUTSIDE/claude.json
+uv run spm changed OUTSIDE/codex.json OUTSIDE/codex-2.json     # which cells differ between two runs
+uv run spm page OUTSIDE/shell.json OUTSIDE/claude.json OUTSIDE/codex.json --guess-sheet SHEET.md --out OUTSIDE/PAGE.html
 ```
 
 `spm column` runs the tests in a child process and writes one grid. This measures what a
@@ -128,3 +130,8 @@ Each agent's own settings add exactly one rule to the column: deny reading the l
 file, the column stays blank. `--loosen outside-write` opens one more rule on purpose, to show
 that only the expected cell changes. Its grid is its own mode (`workspace-write-outside-write`,
 `sandboxed-outside-write`), so it is never mistaken for the strict column.
+
+`page` takes one grid per harness. It refuses a grid from another Mac, a grid that does not
+carry the recorded sheet's hash, a file that is not a grid, and an output file that exists.
+`changed` refuses blank grids, odd files, and runs of different harnesses, machines or modes;
+a loosened run may be compared with its strict one. Both exit with 2 and say why.

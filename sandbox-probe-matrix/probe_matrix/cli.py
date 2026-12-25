@@ -42,7 +42,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from probe_matrix import guess
 
         return guess.main(args[1:])
-    if args and args[0] in {"column", "child"}:
+    if args and args[0] in {"column", "page", "changed", "child"}:
         from probe_matrix import column
 
         return column.main(args)
@@ -60,7 +60,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                      help="opt in to the Keychain Reach wing (metadata counts only; never values)")
     commands.add_parser("report", help="delegate to optional reporter")
     commands.add_parser("guess", help="blank guess sheet and its hash record")
-    commands.add_parser("column", help="measure one column and write its grid")
+    for name, text in (("column", "measure one column and write its grid"), ("changed", "cells that differ between two runs"),
+                       ("page", "the chart beside the guesses")):
+        commands.add_parser(name, help=text)
     parsed = parser.parse_args(args)
     if parsed.command != "run":  # these take their own arguments, before any option of this parser
         parser.error("--dry-run goes with run only")
