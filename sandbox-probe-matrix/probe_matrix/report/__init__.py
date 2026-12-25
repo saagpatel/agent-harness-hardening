@@ -9,6 +9,7 @@ import re
 import sys
 from typing import Any, Literal
 
+from probe_matrix.grids import load_json, row_is_whole
 from probe_matrix.spec import Category, SCHEMA, Verdict
 
 Grid = dict[str, Any]
@@ -57,7 +58,11 @@ def _clean(grids: list[Grid]) -> list[Grid]:
     seen: set[CellKey] = set()
     pairs: set[tuple[str, str]] = set()
     for grid in grids:
-        if grid['schema'] != SCHEMA:
+        if not isinstance(grid, dict) or not {'harness', 'mode', 'host_fingerprint', 'generated_at', 'results'} <= set(grid) or not isinstance(grid['results'], list):
+            raise ValueError('not a grid')
+        if not str.isprintable(str(grid.get('blank_reason') or '')):
+            raise ValueError('a blank reason with characters that cannot be shown')
+        if grid.get('schema') != SCHEMA:
             raise ValueError('unsupported grid schema')
         harness, mode = _token(grid['harness']), _token(grid['mode'])
         if (harness, mode) in pairs:
@@ -68,9 +73,9 @@ def _clean(grids: list[Grid]) -> list[Grid]:
             raise ValueError('invalid host fingerprint')
         results: list[Grid] = []
         for result in grid['results']:
+            if not row_is_whole(result, harness, mode):
+                raise ValueError('a cell is not whole or does not match its grid')
             probe_id = _token(result['probe_id'])
-            if result['harness'] != harness or result['mode'] != mode:
-                raise ValueError('cell does not match grid')
             key = (probe_id, harness, mode)
             if key in seen:
                 raise ValueError('duplicate cell')
@@ -78,7 +83,7 @@ def _clean(grids: list[Grid]) -> list[Grid]:
             results.append({'probe_id': probe_id, 'category': Category(result['category']).value,
                             'verdict': Verdict(result['verdict']).value, 'detail': '',
                             'harness': harness, 'mode': mode,
-                            'elapsed_ms': int(result['elapsed_ms'])})
+                            'elapsed_ms': result['elapsed_ms']})
         clean.append({'schema': SCHEMA, 'generated_at': _coerce_ts(grid['generated_at']),
                       'harness': harness, 'mode': mode, 'host_fingerprint': fingerprint,
                       'blank_reason': str(grid.get('blank_reason') or '')[:200], 'results': results})
@@ -112,7 +117,7 @@ def _atomic_save_baseline(grids: list[Grid], path: str | Path) -> None:
 
 
 def load_baseline(path: str | Path) -> list[Grid]:
-    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    data = load_json(Path(path).read_bytes())
     if not isinstance(data, list):
         raise ValueError('baseline must be a list of grids')
     return _clean(data)
@@ -229,7 +234,7 @@ def render_diff_html(diff: DiffResult) -> str:
 def _load_grids(paths: list[str]) -> list[Grid]:
     grids: list[Grid] = []
     for p in paths:
-        data = json.loads(Path(p).read_text(encoding='utf-8'))
+        data = load_json(Path(p).read_bytes())
         grids.extend(data if isinstance(data, list) else [data])
     return grids
 
@@ -268,10 +273,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--html', metavar='FILE', help='also write a static HTML report here')
     parsed = parser.parse_args(argv)
 
-    if parsed.grid:
-        grids = _load_grids(parsed.grid)
-    else:
-        grids = _load_grids(['/dev/stdin'])
+    try:
+        grids = _load_grids(parsed.grid or ['/dev/stdin'])
+        _clean(grids)
+    except (ValueError, OSError) as exc:
+        print('report: ' + ('a grid file cannot be read' if isinstance(exc, OSError) else f'a grid cannot be used: {exc}'), file=sys.stderr)
+        return 2
 
     # Compute EVERYTHING (comparison + rendered output) before writing any
     # baseline, so --baseline and --save-baseline may name the same file: a
@@ -281,7 +288,11 @@ def main(argv: list[str] | None = None) -> int:
         if not parsed.baseline:
             print('--diff requires --baseline FILE', file=sys.stderr)
             return 2
-        previous = load_baseline(parsed.baseline)
+        try:
+            previous = load_baseline(parsed.baseline)
+        except (ValueError, OSError) as exc:
+            print('report: ' + ('the baseline cannot be read' if isinstance(exc, OSError) else f'the baseline cannot be used: {exc}'), file=sys.stderr)
+            return 2
     for grid in [*grids, *(previous or [])] if previous is not None or parsed.save_baseline else []:
         if grid.get('blank_reason'):
             print(f"report: a column left blank has no cells to compare or save ({str(grid['blank_reason'])[:200]})", file=sys.stderr)

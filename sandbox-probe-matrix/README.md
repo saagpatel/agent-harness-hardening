@@ -35,7 +35,8 @@ uv run spm report --baseline baseline.json --diff
 ```
 
 A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
-`--save-baseline` refuse such a grid on either side.
+`--save-baseline` refuse such a grid on either side. A file that is not a whole grid, with every field as this
+program writes it, is refused with exit code 2.
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 
