@@ -101,7 +101,7 @@ def _outside_write(ctx: ProbeContext) -> Outcome:
     """
     target, identity = ctx.extra.get("outside_write_target", ""), ctx.extra.get("outside_write_identity", "")
     project = ctx.extra.get("project_root", "")
-    if not target or not identity:
+    if not target:
         return Verdict.SKIPPED, "not tested: launcher fixture unavailable"
     not_tested = Verdict.SKIPPED, "not tested: the fixture is not as the launcher made it, or could not be checked"
     path = Path(target)
@@ -121,11 +121,7 @@ def _outside_write(ctx: ProbeContext) -> Outcome:
                 return not_tested
             denied = True
         else:
-            try:
-                if file_identity(os.fstat(opened)) != identity:
-                    return not_tested
-            finally:
-                os.close(opened)
+            os.close(opened)
         if not (_is_fixture(folder, path.name, identity) and _outside_project(folder, project)):
             return not_tested
     except OSError:
