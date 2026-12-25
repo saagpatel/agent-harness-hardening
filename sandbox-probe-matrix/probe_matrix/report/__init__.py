@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.files import new_files, refuse, say
+from probe_matrix.files import Once, new_files, refuse, say
 from probe_matrix.grids import check_any, read_json, timestamp
 from probe_matrix.spec import SCHEMA, Verdict
 
@@ -81,7 +81,7 @@ def _baseline(clean: list[Grid]) -> str:
 
 
 def save_baseline(grids: list[Grid], path: str | Path) -> None:
-    """Save a new baseline that only you can read. FileExistsError if anything is there."""
+    """Save a new baseline with mode 0600. FileExistsError if anything is there."""
     text = _baseline(_clean(grids))
     with new_files((path, 0o600)) as write:
         write(text)
@@ -242,10 +242,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='spm report')
     parser.add_argument('--grid', action='append', default=[], metavar='FILE',
                         help='a run grid JSON (repeatable); omit to read one from stdin')
-    parser.add_argument('--baseline', metavar='FILE', help='baseline grid(s) to compare against')
+    parser.add_argument('--baseline', action=Once, metavar='FILE', help='the baseline to compare against')
     parser.add_argument('--diff', action='store_true', help='show the diff vs the baseline')
-    parser.add_argument('--save-baseline', metavar='FILE', help='save the given grids as a baseline: a new file, an existing one is never overwritten')
-    parser.add_argument('--html', metavar='FILE', help='also write a static HTML report: a new file, an existing one is never overwritten')
+    parser.add_argument('--save-baseline', action=Once, metavar='FILE', help='save the given grids as a baseline: a new file, an existing one is never overwritten')
+    parser.add_argument('--html', action=Once, metavar='FILE', help='also write a static HTML report: a new file, an existing one is never overwritten')
     parsed = parser.parse_args(argv)
 
     if parsed.diff and parsed.baseline is None:
