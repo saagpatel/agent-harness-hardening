@@ -133,8 +133,9 @@ A transcript line that cannot be read is a refusal too. So is any exit status ot
 command, a description and a time limit, and nothing else, so it cannot ask for the background or to leave the
 sandbox. A result that says the script was interrupted or went on in the background is refused.
 
-Each agent starts in a session of its own, and its whole process group is ended on every exit. A process that
-leaves this group is not. After a SIGKILL of the launcher the agent itself goes on: end it by hand.
+Each agent starts in a session of its own, and a kill is sent to its whole process group on every exit. A process that
+leaves this group is not reached. An agent that is still there five seconds after the kill is reported, and the run does
+not count. After a SIGKILL of the launcher the agent itself goes on: end it by hand.
 
 The version in the grid comes from the same program, found once, asked with the same environment in the folder
 of the run, before and after it. The two must be equal in every byte of the normal output and in the exit status, or
