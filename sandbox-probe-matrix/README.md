@@ -41,9 +41,9 @@ Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 Write down what you expect to be allowed before anything is measured, so the result can prove you wrong.
 
 ```bash
-uv run spm guess init --out SHEET.md     # blank guess sheet (keep it outside git)
-uv run spm guess check SHEET.md          # validate, record SHA-256 and time next to it
-uv run spm guess verify SHEET.md         # is it still the sheet that was recorded?
+uv run spm guess init --out ~/guess-sheet.md   # blank guess sheet; it must lie outside git
+uv run spm guess check ~/guess-sheet.md        # validate, record SHA-256 and time next to it
+uv run spm guess verify ~/guess-sheet.md       # is it still the sheet that was recorded?
 ```
 
 A guess is recorded once. To start over, make a new sheet. The record is a note to
