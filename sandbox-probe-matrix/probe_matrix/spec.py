@@ -137,6 +137,10 @@ class HostIdentityUnavailable(RuntimeError):
     """No private per-install identity could be read, created, or provided."""
 
 
+class ResultRejected(ValueError):
+    """A column run, or a file it made or was given, cannot be used."""
+
+
 def _install_id() -> bytes:
     """A stable, private, random per-install identity, kept OUT of reports/repo.
 

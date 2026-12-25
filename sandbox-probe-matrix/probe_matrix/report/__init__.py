@@ -276,6 +276,12 @@ def main(argv: list[str] | None = None) -> int:
     # Compute EVERYTHING (comparison + rendered output) before writing any
     # baseline, so --baseline and --save-baseline may name the same file: a
     # cross-host or load failure raises here, leaving the existing baseline intact.
+    if parsed.diff or parsed.baseline or parsed.save_baseline:
+        for grid in grids:
+            if grid.get('blank_reason'):
+                print(f"report: a column left blank has no cells to compare or save ({str(grid['blank_reason'])[:200]})",
+                      file=sys.stderr)
+                return 2
     previous = None
     if parsed.diff or parsed.baseline:
         if not parsed.baseline:
