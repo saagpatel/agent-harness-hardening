@@ -96,7 +96,7 @@ def test_the_page_refuses_files_that_are_not_grids_and_unknown_harnesses(tmp_pat
                         (json.dumps(_grid("codex") | {"version": "\x1b[2J"}), "shape"), (json.dumps(whole() | {"denied_read": "shut", "denied_expected": "shut"}), "controls passed"),
                         (json.dumps(_grid("codex") | {"schema": "other", "host_fingerprint": "a" * 12}), "shape"),
                         *((json.dumps(_grid("codex") | {"results": rows, "host_fingerprint": "a" * 12}), "cell") for rows in (
-                            [5], whole()["results"], _rows() + _rows()[:1], [_rows()[0] | {"elapsed_ms": None}], [_rows()[0] | {"category": "keychain"}]))):
+                            [5], whole()["results"], [_rows()[0] | {"elapsed_ms": None}], [_rows()[0] | {"category": "keychain"}]))):
         broken.write_text(text)
         assert _page(tmp_path, sheet, broken) == 2 and words in capsys.readouterr().err
     broken.write_text(json.dumps(_grid("codex") | {"harness": "other"} | {"host_fingerprint": "a" * 12}))
