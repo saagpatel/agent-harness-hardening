@@ -309,6 +309,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
             with _stoppable():
                 version = adapter.version(rules.folder)
             label = {**adapter.label(rules), "version": version.shown}
+            label["settings"]["outside_folder"] = "set by the user" if os.environ.get("SPM_OUTSIDE_DIR") else "the usual one"
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RUN_ENV: run, "SPM_LABEL": json.dumps(label)}
             argv = [sys.executable, "-I", "-m", "probe_matrix", "child",
                     "--manifest", str(fixtures.manifest), "--out", str(out)]

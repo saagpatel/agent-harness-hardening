@@ -24,6 +24,7 @@ import shutil
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from probe_matrix.grids import load_json
 from probe_matrix.process import run_in_own_group
 from probe_matrix.spec import ResultRejected
 from probes.core.network import PROXY, proxy_placeholders
@@ -32,6 +33,7 @@ AGENT_TIMEOUT = 300.0
 SCRIPT = "measure.sh"
 DENIED = "control-denied"  # the launcher's file that the confined column is told to hide
 DENY_NOTE = "denies reading one launcher-made file"
+_BACKGROUND = re.compile(r"\b(?:running in|moved to) (?:the )?background\b|\bbackgrounded by\b", re.IGNORECASE)  # its own words for that
 _VERSION = re.compile(r"[A-Za-z][A-Za-z-]{0,30} \d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.]{1,30})?|\d+(?:\.\d+){1,3} \([A-Za-z][A-Za-z -]{0,30}\)")
 
 
@@ -178,13 +180,17 @@ def check_one_sandboxed_run(stream: bytes) -> None:
         raise odd from None
     for line in filter(str.strip, text.split("\n")):
         try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
+            row = load_json(line)
+        except ValueError:
             raise odd from None
         message = row.get("message", {}) if isinstance(row, dict) else None
         content = message.get("content", []) if isinstance(message, dict) else None
         if not isinstance(content, (list, str)) or not isinstance(row.get("type"), str):
             raise odd
+        for side in [row[key] for key in ("tool_use_result", "toolUseResult") if key in row]:  # what is said beside a result
+            if not isinstance(side, dict) or side.get("interrupted", False) is not False \
+                    or any("background" in key.lower() and value is not None and value is not False for key, value in side.items()):
+                raise ResultRejected("the script was interrupted, went on in the background, or ended in a way that cannot be read")
         ends.append(row.get("type") == "result")
         for block in content if isinstance(content, list) else []:
             kind = block.get("type") if isinstance(block, dict) else None
@@ -203,7 +209,7 @@ def check_one_sandboxed_run(stream: bytes) -> None:
     call, given = calls[0], calls[0].get("input")
     if call.get("name") != "Bash" or not isinstance(given, dict):
         raise ResultRejected("the agent used a tool other than Bash")
-    if str(given.get("command")).strip() != f"sh {SCRIPT}":
+    if not isinstance(given.get("command"), str) or given["command"].strip() != f"sh {SCRIPT}":
         raise ResultRejected("the agent ran something other than the script")
     if set(given) - {"command", "description", "timeout"} or type(given.get("description", "")) is not str or type(given.get("timeout", 1)) not in (int, float):
         raise ResultRejected("the agent asked for more than to run the script, such as to leave the sandbox or to run in the background")
@@ -211,5 +217,9 @@ def check_one_sandboxed_run(stream: bytes) -> None:
     if [kind for kind, _ in steps] != ["tool_use", "tool_result"] or not (isinstance(name, str) and name) \
             or result.get("tool_use_id") != name or result.get("is_error", False) is not False:
         raise ResultRejected("the transcript does not show one good result for that one tool call")
-    if "background" in json.dumps(result).lower():  # the script itself prints nothing
+    said = result.get("content", "")
+    texts = [part.get("text", "") if isinstance(part, dict) else part for part in (said if isinstance(said, list) else [said])]
+    if not all(isinstance(text, str) for text in texts):
+        raise odd
+    if _BACKGROUND.search(" ".join(texts)):
         raise ResultRejected("the script went on in the background, so nothing shows how it ended")
