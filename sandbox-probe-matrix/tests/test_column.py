@@ -177,7 +177,7 @@ def test_a_stop_gets_through_while_the_launcher_looks_for_a_sandbox(monkeypatch:
         time.sleep(20)
         return ""
 
-    for name in ("inherited_sandbox", "host_fingerprint"):
+    for name in ("inherited_sandbox", "host_fingerprint", "_outside_base"):
         with monkeypatch.context() as patch:
             patch.setattr(outer if name == "inherited_sandbox" else column, name, slow)
             began = time.monotonic()
@@ -192,6 +192,13 @@ def test_the_usual_outside_folder_is_named_without_links(tmp_path: Path, monkeyp
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("SPM_OUTSIDE_DIR")
     assert column._outside_base() == (tmp_path / "real").resolve() / ".cache" / "sandbox-probe-matrix" / "outside"
+
+
+def test_an_outside_folder_whose_link_leads_in_a_circle_is_no_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    monkeypatch.setenv("SPM_OUTSIDE_DIR", str(tmp_path / "loop" / "x"))
+    assert column.main(["column"]) in (0, 2)
+    capsys.readouterr()
 
 
 def test_a_mac_without_an_identity_is_refused_before_anything_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:

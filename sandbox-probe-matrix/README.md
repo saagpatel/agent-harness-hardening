@@ -97,7 +97,7 @@ to read it, and each grid says which was expected (`denied_expected`). The child
 and after the tests, and one wrong read leaves the column blank. When the child has ended, the
 launcher reads that file and the list of fixtures itself, and a change to either leaves the column
 blank. A blank column exits with 1, every other failure with 2. A run you stop exits with 130 (Ctrl-C),
-143 (SIGTERM) or 129 (SIGHUP) and removes what it made. If its result was already complete, the file stays.
+143 (SIGTERM), 129 (SIGHUP) or 131 (Ctrl-\\) and removes what it made. If its result was already complete, the file stays.
 
 The environment is trimmed: the child gets `PATH`, its run id and its label. For each proxy variable
 that is set, it gets a fixed placeholder, never the value. So the two proxy tests say whether the
