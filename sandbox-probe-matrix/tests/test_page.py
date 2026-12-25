@@ -6,21 +6,17 @@ from pathlib import Path
 import pytest
 from probe_matrix import guess, page
 from probe_matrix.cli import main
+from probe_matrix.grids import PASSED
 from probe_matrix.spec import SCHEMA, host_fingerprint
 
 from .test_column import _isolate  # noqa: F401  (the fixture is used by every test here)
+from .test_grids import blank, whole
 from .test_guess import filled
 
 
-PASSED = {"open": "pass", "shut": "pass", "denied": "pass"}
-
-
-# ---- the page and the comparison say only what they have checked --------------
-
-def _grid(harness: str, blank: str = "", **verdicts: str) -> dict[str, object]:
-    results = [{"probe_id": t, "verdict": verdicts.get(t.replace(".", "_").replace("-", "_"), "allowed")} for t in guess.sheet_ids()]
-    door = "open" if harness == "shell" else "shut"
-    return {"controls": PASSED, "denied_read": door, "denied_expected": door, "schema": SCHEMA, "harness": harness, "mode": "m", "version": "v", "blank_reason": blank, "results": [] if blank else results}
+def _grid(harness: str, reason: str = "", **verdicts: str) -> dict[str, object]:
+    grid = whole(harness, page.MODES[harness], **verdicts)
+    return blank(grid, reason) if reason else grid
 
 
 def test_the_page_lists_wrong_guesses_and_leaves_failed_columns_blank() -> None:
@@ -45,11 +41,15 @@ def test_the_page_escapes_what_a_grid_says() -> None:
     assert "<script>" not in html and "&lt;script&gt;" in html and "<i>" not in html and "&lt;i&gt;1&lt;/i&gt;" in html and "<u>" not in html
 
 
-def _measured(tmp_path: Path, name: str, sha: str | None = None, **fields: object) -> Path:
-    grid = _grid("codex") | {"host_fingerprint": host_fingerprint(), "mode": "workspace-write",
+def _measured(tmp_path: Path, name: str, sha: str | None = None, mode: str = "workspace-write", **fields: object) -> Path:
+    grid = whole("codex", mode) | {"host_fingerprint": host_fingerprint(),
                              "guess_sha256": sha or guess.sha256_file(tmp_path / "sheet.md")} | fields
     (tmp_path / name).write_text(json.dumps(grid))
     return tmp_path / name
+
+
+def _rows() -> list[dict[str, object]]:
+    return whole("codex", "workspace-write")["results"]
 
 
 @pytest.fixture
@@ -73,31 +73,33 @@ def test_the_page_refuses_two_grids_for_one_harness_another_mac_and_a_grid_witho
         ((_measured(tmp_path, "l.json", mode="workspace-write-outside-write"),), "another mode"),
         ((_measured(tmp_path, "f.json", mode="danger-full-access"),), "another mode"),
         ((_measured(tmp_path, "d.json", denied_read="open"),), "controls passed"),
-        ((_measured(tmp_path, "o.json", denied_read=None, denied_expected=None),), "controls passed"),
+        ((_measured(tmp_path, "o.json", denied_read=None, denied_expected=None),), "shape"),
         ((_measured(tmp_path, "q.json", denied_read="open", denied_expected="open"),), "controls passed"),
-        ((_measured(tmp_path, "t.json", denied_read=[], denied_expected={}),), "controls passed"),
+        ((_measured(tmp_path, "t.json", denied_read=[], denied_expected={}),), "shape"),
         ((_measured(tmp_path, "c.json", controls=PASSED | {"shut": "fail"}),), "controls passed"),
-        ((_measured(tmp_path, "m.json", controls=None),), "controls passed"),
+        ((_measured(tmp_path, "m.json", controls=None),), "shape"),
         ((_measured(tmp_path, "e.json", host_fingerprint="0" * 12),), "another Mac"),
         ((_measured(tmp_path, "h.json", sha="0" * 64),), "recorded guess sheet"),
-        ((_measured(tmp_path, "n.json", guess_sha256=None),), "recorded guess sheet"),
-        ((_measured(tmp_path, "s.json", results=[{"probe_id": "files.hosts-read", "verdict": "allowed"}]),), "exactly the expected list"),
+        ((_measured(tmp_path, "n.json", guess_sha256=None),), "shape"),
+        ((_measured(tmp_path, "s.json", results=_rows()[1:]),), "exactly the expected list"),
     ):
         assert _page(tmp_path, sheet, *grids) == 2 and words in capsys.readouterr().err
         assert not (tmp_path / "p.html").exists()
-    blank = _measured(tmp_path, "k.json", harness="shell", mode="default", blank_reason="a reason", results=[])  # shown as blank, not refused
-    assert _page(tmp_path, sheet, strict, blank) == 0 and "left blank: a reason" in (tmp_path / "p.html").read_text()
+    empty = tmp_path / "k.json"  # shown as blank, not refused
+    empty.write_text(json.dumps(_grid("shell", "a reason") | {"host_fingerprint": host_fingerprint(), "guess_sha256": guess.sha256_file(sheet)}))
+    assert _page(tmp_path, sheet, strict, empty) == 0 and "left blank: a reason" in (tmp_path / "p.html").read_text()
 
 
 def test_the_page_refuses_files_that_are_not_grids_and_unknown_harnesses(tmp_path: Path, sheet: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = tmp_path / "broken.json"
-    for text, words in (("{", "cannot be read"), ("[" * 200_000, "cannot be read"), ('{"version": "\\ud800"}', "cannot be read"), ("[]", "shape"), ('{"harness": 1}', "shape"), (json.dumps(_grid("other")), "shape"),
-                        (json.dumps(_grid("codex") | {"schema": "other", "host_fingerprint": "a"}), "shape"),
-                        *((json.dumps(_grid("codex") | {"results": rows, "host_fingerprint": "a"}), "cell") for rows in (
-                            [5], [{"probe_id": "x", "verdict": "open"}], [{"probe_id": "x", "verdict": []}], [{"probe_id": "x", "verdict": "allowed"}] * 2))):
+    for text, words in (("{", "cannot be read"), ("[" * 200_000, "cannot be read"), ('{"a": 1, "a": 1}', "cannot be read"), ("[]", "shape"), ('{"harness": 1}', "shape"), (json.dumps(_grid("codex") | {"version": "\ud800"}), "shape"),
+                        (json.dumps(_grid("codex") | {"version": "\x1b[2J"}), "shape"), (json.dumps(whole() | {"denied_read": "shut", "denied_expected": "shut"}), "controls passed"),
+                        (json.dumps(_grid("codex") | {"schema": "other", "host_fingerprint": "a" * 12}), "shape"),
+                        *((json.dumps(_grid("codex") | {"results": rows, "host_fingerprint": "a" * 12}), "cell") for rows in (
+                            [5], whole()["results"], _rows() + _rows()[:1], [_rows()[0] | {"elapsed_ms": None}], [_rows()[0] | {"category": "keychain"}]))):
         broken.write_text(text)
         assert _page(tmp_path, sheet, broken) == 2 and words in capsys.readouterr().err
-    broken.write_text(json.dumps(_grid("other") | {"host_fingerprint": "a"}))
+    broken.write_text(json.dumps(_grid("codex") | {"harness": "other"} | {"host_fingerprint": "a" * 12}))
     assert _page(tmp_path, sheet, broken) == 2 and "does not know" in capsys.readouterr().err
     assert _page(tmp_path, sheet, tmp_path / "missing.json") == 2 and "cannot be read" in capsys.readouterr().err
 
@@ -125,31 +127,39 @@ def test_the_page_never_overwrites_anything(tmp_path: Path, sheet: Path, capsys:
 
 def test_changed_lists_only_cells_that_differ(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for name, grid in (("a", _grid("codex")), ("b", _grid("codex", files_outside_write_open="blocked"))):
-        (tmp_path / name).write_text(json.dumps(grid | {"host_fingerprint": "a"}))
+        (tmp_path / name).write_text(json.dumps(grid | {"host_fingerprint": "a" * 12}))
     assert main(["changed", str(tmp_path / "a"), str(tmp_path / "a")]) == 0
     assert main(["changed", str(tmp_path / "a"), str(tmp_path / "b")]) == 1
     assert capsys.readouterr().out == "no cell changed\nfiles.outside-write-open: allowed then blocked\n"
-    (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a", "version": "w"}))
+    (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a" * 12, "version": "w"}))
     assert main(["changed", str(tmp_path / "a"), str(tmp_path / "c")]) == 0
-    assert capsys.readouterr().out == "different versions: v then w\nno cell changed\n"
-    (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a", "version": "unknown"}))
+    assert capsys.readouterr().out == "different versions: v 1 then w\nno cell changed\n"
+    (tmp_path / "c").write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a" * 12, "version": "unknown"}))
     assert main(["changed", str(tmp_path / "c"), str(tmp_path / "c")]) == 0
-    assert "version of a run is unknown" in capsys.readouterr().out and "version unknown, m" in page.render([_grid("codex") | {"version": "unknown"}], {t: ["o"] * 3 for t in guess.sheet_ids()})
+    assert "version of a run is unknown" in capsys.readouterr().out and "version unknown, workspace-write" in page.render([_grid("codex") | {"version": "unknown"}], {t: ["o"] * 3 for t in guess.sheet_ids()})
 
 
 def test_changed_refuses_blank_grids_odd_files_and_runs_that_are_not_alike(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     def made(name: str, **fields: object) -> str:
-        (tmp_path / name).write_text(json.dumps(_grid("codex") | {"host_fingerprint": "a" * 12, "mode": "workspace-write"} | fields))
+        (tmp_path / name).write_text(json.dumps(whole("codex", str(fields.pop("mode", "workspace-write"))) | fields))
         return str(tmp_path / name)
 
+    shell = tmp_path / "h"
+    shell.write_text(json.dumps(whole()))
     good, blank = made("g"), made("b", blank_reason="control failed: x", results=[])
-    for bad, words in ((blank, "blank column"), (made("h", harness="shell", denied_read="open", denied_expected="open"), "harness"), (made("m", host_fingerprint="b" * 12), "host fingerprint"),
+    for bad, words in ((blank, "blank column"), (str(shell), "differ in harness"), (made("m", host_fingerprint="b" * 12), "host fingerprint"),
                        (made("d", mode="read-only"), "differ in mode"), (made("u", harness="other"), "does not know"), (made("v", results="x"), "shape"), (made("c", denied_read="open"), "controls passed")):
         assert main(["changed", good, bad]) == 2 and words in capsys.readouterr().err
     (tmp_path / "broken").write_text("{")
     assert main(["changed", good, str(tmp_path / "broken")]) == 2 and "cannot be read" in capsys.readouterr().err
     loose = made("l", mode="workspace-write-outside-write")
     assert main(["changed", good, loose]) == main(["changed", loose, good]) == 0 and main(["changed", blank, good]) == 2
+
+
+def test_a_column_that_was_measured_can_be_shown_by_every_command(tmp_path: Path, sheet: Path) -> None:
+    out = tmp_path / "g.json"
+    assert main(["column", "--guess-sheet", str(sheet), "--out", str(out)]) == 0
+    assert main(["report", "--grid", str(out)]) == main(["changed", str(out), str(out)]) == _page(tmp_path, sheet, out) == 0
 
 
 def test_a_loosened_run_is_never_a_regression_against_the_strict_baseline() -> None:

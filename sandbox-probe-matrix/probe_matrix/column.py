@@ -356,22 +356,12 @@ def verdict_table(grid: dict[str, Any]) -> dict[str, str]:
 def load_grid(path: Path) -> dict[str, Any]:
     """A grid file as this program writes it, or a refusal in plain words."""
     try:
-        grid = json.loads(path.read_text(encoding="utf-8"))
-        json.dumps(grid, ensure_ascii=False).encode()  # half a character could not be printed or written later
-    except (OSError, ValueError, RecursionError) as exc:
+        grid = check_grid(load_json(path.read_bytes()))
+    except ResultRejected as exc:
+        raise guess.GuessError(str(exc)) from exc
+    except (OSError, ValueError) as exc:
         raise guess.GuessError("a grid file cannot be read or is not JSON") from exc
-    shapes = {"harness": str, "mode": str, "version": str, "host_fingerprint": str, "blank_reason": str, "results": list}
-    if not isinstance(grid, dict) or grid.get("schema") != SCHEMA or any(not isinstance(grid.get(key), kind) for key, kind in shapes.items()):
-        raise guess.GuessError("a grid file does not have the shape this program writes")
-    if grid["harness"] not in page.ORDER:
-        raise guess.GuessError("a grid is from a harness this program does not know")
-    if any(not isinstance(r, dict) or not isinstance(r.get("probe_id"), str) or r.get("verdict") not in list(page.WORDS) for r in grid["results"]):
-        raise guess.GuessError("a grid file has a cell this program did not write")
-    if len(verdict_table(grid)) != len(grid["results"]):
-        raise guess.GuessError("a grid file has two cells for one test")
-    door = "open" if grid["harness"] == "shell" else "shut"
-    proof = [grid.get("controls"), grid.get("denied_read"), grid.get("denied_expected")]
-    if not grid["blank_reason"] and proof != [{"open": "pass", "shut": "pass", "denied": "pass"}, door, door]:
+    if grid["denied_expected"] != ("open" if grid["harness"] == "shell" else "shut"):
         raise guess.GuessError("a grid does not show that its controls passed: measure it again")
     return grid
 
