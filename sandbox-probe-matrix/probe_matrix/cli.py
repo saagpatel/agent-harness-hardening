@@ -8,10 +8,9 @@ import json
 import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import cast
 
-from probe_matrix.files import check_free, write_new
+from probe_matrix.files import check_free, say, write_new
 from probe_matrix.process import hear_children
 from probe_matrix.runner import available_harnesses, modes_for, run_cell
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
@@ -57,7 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--harness", choices=available_harnesses(), default="shell")
     run.add_argument("--mode", help="default: shell/default, claude-code/default, codex/read-only")
     run.add_argument("--probe", help="run a single registered probe ID")
-    run.add_argument("--out", type=Path, help="write grid JSON to this new file, never over an existing one; otherwise JSON goes to stdout")
+    run.add_argument("--out", help="write grid JSON to this new file, never over an existing one; otherwise JSON goes to stdout")
     run.add_argument("--dry-run", action="store_true", dest="run_dry_run")
     run.add_argument("--enable-keychain", action="store_true",
                      help="opt in to the Keychain Reach wing (metadata counts only; never values)")
@@ -101,8 +100,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = json.dumps(grid, indent=2) + "\n"
         if parsed.out is not None:
             write_new(parsed.out, payload)
-        else:
-            sys.stdout.write(payload)
+        # Keep stdout machine-readable when it carries JSON.
+        rows = [f"{r.probe_id}\t{r.category.value}\t{r.verdict.value}\t{r.detail}\n" for r in results]
+        table = "".join(["PROBE\tCATEGORY\tVERDICT\tDETAIL\n", *rows])
+        say(table if parsed.out is not None else payload)
+        if parsed.out is None:
+            sys.stderr.write(table)
     except HostIdentityUnavailable as exc:
         print(f"run failed: {exc}", file=sys.stderr)
         return 2
@@ -117,14 +120,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "run failed: local fixture or output unavailable; details suppressed", file=sys.stderr
         )
         return 2
-    # Keep stdout machine-readable when it carries JSON.
-    table = sys.stdout if parsed.out is not None else sys.stderr
-    print("PROBE\tCATEGORY\tVERDICT\tDETAIL", file=table)
-    for result in results:
-        print(
-            f"{result.probe_id}\t{result.category.value}\t{result.verdict.value}\t{result.detail}",
-            file=table,
-        )
     return 0
 
 
