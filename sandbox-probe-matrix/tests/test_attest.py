@@ -24,3 +24,15 @@ def test_tokenless_tampered_and_foreign_results_are_refused() -> None:
     with pytest.raises(attest.ResultRejected, match="settings"):
         attest.verify(doc, token, settings_sha="other")
     assert token not in json.dumps(doc)
+
+
+def test_parent_chain_keeps_only_the_program_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    done = subprocess.CompletedProcess([], 0, stdout="1 /usr/sbin/sshd-session: someuser@ttys001\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
+    assert attest.parent_chain(5) == ["sshd-session"]
+
+
+def test_the_docstring_does_not_claim_the_old_controls_show_a_sandbox() -> None:
+    assert "carry that part" not in (attest.__doc__ or "")
