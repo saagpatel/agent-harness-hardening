@@ -2,8 +2,10 @@
 
 `spm guess init` writes a blank sheet. A person fills it in (outside the repo).
 `spm guess check` validates it against the real list of tests and records its
-SHA-256 and the time in a file next to the sheet. Agent columns refuse to run
-until that record exists and still matches the sheet (`require_recorded_guess`).
+SHA-256 and the time in a file next to the sheet. The record can be made only
+once. `require_recorded_guess` returns the recorded hash, and refuses when there
+is no record or the sheet changed after it. The record is a note to yourself:
+it does not stop anyone from editing the sheet and the record by hand.
 The sheet and its record hold opinions, never measurements, and stay out of git.
 """
 
@@ -168,7 +170,9 @@ def validate(text: str) -> dict[str, list[str]]:
 
 
 def record_path(sheet: Path) -> Path:
-    return sheet.with_name(sheet.name + ".hash.json")
+    """Next to the real file, so a link never moves the record into a repository."""
+    real = sheet.resolve()
+    return real.with_name(real.name + ".hash.json")
 
 
 def sha256_file(sheet: Path) -> str:
@@ -194,14 +198,18 @@ def record(sheet: Path) -> dict[str, object]:
         "recorded_at": datetime.now(ZoneInfo("America/Los_Angeles")).isoformat(timespec="seconds"),
         "rows": len(answers),
     }
-    record_path(sheet).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    try:
+        with record_path(sheet).open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(doc, indent=2) + "\n")
+    except FileExistsError as exc:
+        raise GuessError("this sheet already has a recorded guess, and a guess is recorded only once; make a new sheet to start over") from exc
     return doc
 
 
 def require_recorded_guess(sheet: Path | None) -> str:
-    """Return the recorded hash, or raise GuessError. Agent columns call this first."""
+    """Return the recorded hash, or raise GuessError."""
     if sheet is None:
-        raise GuessError("no guess sheet given: agent columns do not run before guesses are recorded")
+        raise GuessError("no guess sheet given")
     try:
         doc = json.loads(record_path(sheet).read_text(encoding="utf-8"))
         current = sha256_file(sheet)
@@ -221,10 +229,11 @@ def main(args: Sequence[str]) -> int:
     parsed = parser.parse_args(list(args))
     try:
         if parsed.action == "init":
-            if inside_git(parsed.out):
+            out = parsed.out.resolve()
+            if inside_git(out):
                 raise GuessError("keep the sheet outside any git repository")
             try:
-                with parsed.out.open("x", encoding="utf-8") as sheet:
+                with out.open("x", encoding="utf-8") as sheet:
                     sheet.write(render_blank())
             except FileExistsError as exc:
                 raise GuessError("sheet already exists; not overwriting") from exc
@@ -234,7 +243,10 @@ def main(args: Sequence[str]) -> int:
             print(f"recorded {doc['rows']} rows, sha256 {str(doc['sha256'])[:12]}..., {doc['recorded_at']}")
         else:
             print("recorded guess matches the sheet: " + require_recorded_guess(parsed.sheet)[:12] + "...")
-    except (GuessError, OSError) as exc:
+    except GuessError as exc:
         print(f"guess: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"guess: a file could not be read or written ({exc.strerror or 'file error'})", file=sys.stderr)
         return 1
     return 0

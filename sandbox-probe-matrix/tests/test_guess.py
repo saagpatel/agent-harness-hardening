@@ -90,3 +90,79 @@ def test_a_sheet_never_overwrites_a_file_or_lies_in_a_repository(tmp_path: Path)
     assert main(["guess", "init", "--out", str(inside)]) == 1 and not inside.exists()
     inside.write_text(filled())
     assert main(["guess", "check", str(inside)]) == 1 and not guess.record_path(inside).exists()
+
+
+def test_a_recorded_guess_cannot_be_recorded_again(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sheet = tmp_path / "sheet.md"
+    sheet.write_text(filled("o"))
+    assert main(["guess", "check", str(sheet)]) == 0
+    first = guess.record_path(sheet).read_text()
+    capsys.readouterr()
+    sheet.write_text(filled("x"))
+    assert main(["guess", "check", str(sheet)]) == 1
+    assert "recorded only once" in capsys.readouterr().err and guess.record_path(sheet).read_text() == first
+
+
+def test_the_record_must_have_its_format_and_the_sheet_hash(tmp_path: Path) -> None:
+    sheet = tmp_path / "sheet.md"
+    sheet.write_text(filled("o"))
+    guess.record(sheet)
+    good = json.loads(guess.record_path(sheet).read_text())
+    for odd in ({**good, "format": "other"}, {**good, "sha256": "0" * 64}, {"format": good["format"]}):
+        guess.record_path(sheet).write_text(json.dumps(odd))
+        with pytest.raises(guess.GuessError):
+            guess.require_recorded_guess(sheet)
+
+
+def test_a_table_row_needs_exactly_six_cells() -> None:
+    row = "| 1 | List | o | x | ? | <sub>files.workdir-read</sub> |"
+    for odd in (row.replace("| ? |", "|"), row.replace("| ? |", "| ? | ? |")):
+        with pytest.raises(guess.GuessError, match="malformed"):
+            guess.parse("## Files\n" + odd)
+    assert guess.parse("## Files\n" + row) == {"files.workdir-read": ["o", "x", "?"]}
+
+
+def test_a_quick_line_takes_only_the_three_letters_and_only_under_a_heading() -> None:
+    text = filled("x")
+    first_group = guess.GROUPS[0][1]
+    bad = text.replace("- Codex: " + "x" * len(first_group), "- Codex: " + "x" * (len(first_group) - 1) + "y", 1)
+    assert bad != text
+    with pytest.raises(guess.GuessError, match="letters"):
+        guess.validate(bad)
+    assert guess.validate("- Shell: ooo\n- Codex: x\n" + text) == guess.validate(text)
+
+
+def test_the_example_row_is_not_a_test() -> None:
+    assert "<sub>example</sub>" in guess.render_blank()
+    assert "example" not in guess.parse(filled("x"))
+
+
+def test_a_link_never_moves_the_sheet_or_its_record_into_a_repository(tmp_path: Path) -> None:
+    repo, safe = tmp_path / "repo", tmp_path / "safe"
+    (repo / ".git").mkdir(parents=True)
+    safe.mkdir()
+    real = safe / "real.md"
+    real.write_text(filled("o"))
+    (repo / "link.md").symlink_to(real)
+    assert main(["guess", "check", str(repo / "link.md")]) == 0
+    assert guess.record_path(real).exists() and sorted(p.name for p in repo.iterdir()) == [".git", "link.md"]
+    assert guess.require_recorded_guess(repo / "link.md") == guess.sha256_file(real)
+    inside = repo / "in.md"
+    inside.write_text(filled("o"))
+    (safe / "back.md").symlink_to(inside)
+    assert main(["guess", "check", str(safe / "back.md")]) == 1
+    assert main(["guess", "init", "--out", str(repo / "new.md")]) == 1
+    (safe / "out.md").symlink_to(repo / "new.md")
+    assert main(["guess", "init", "--out", str(safe / "out.md")]) == 1 and not (repo / "new.md").exists()
+
+
+def test_a_sheet_that_cannot_be_read_is_a_plain_failure(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sheet = tmp_path / "sheet.md"
+    sheet.write_text(filled("o"))
+    sheet.chmod(0)
+    try:
+        assert main(["guess", "check", str(sheet)]) == 1
+    finally:
+        sheet.chmod(0o600)
+    err = capsys.readouterr().err
+    assert "could not be read or written" in err and "Traceback" not in err and not guess.record_path(sheet).exists()
