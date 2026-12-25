@@ -77,12 +77,14 @@ def adapter_for(harness: str) -> ColumnAdapter | None:
 
 def _outside_base() -> Path:
     given = os.environ.get("SPM_OUTSIDE_DIR")
-    return Path(given) if given else Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"
+    return Path(given).resolve() if given else Path.home() / ".cache" / "sandbox-probe-matrix" / "outside"
 
 
 @contextmanager
 def _signals(handler: Any, wanted: Sequence[int] = (signal.SIGTERM, signal.SIGHUP)) -> Iterator[None]:
-    """Use `handler` for these signals, then put the old ones back. Nothing is installed off the main thread."""
+    """Use `handler` for these signals, then put the old ones back. One that was ignored before, as under nohup, stays
+    ignored. Nothing is installed off the main thread."""
+    wanted = [n for n in wanted if signal.getsignal(n) != signal.SIG_IGN]
     try:
         before = [signal.signal(n, handler) for n in wanted]
     except ValueError:
@@ -250,8 +252,14 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
         raise ValueError("unknown mode for selected harness")
     expected = label.get("denied_expected", "shut")
     run = secrets.token_hex(16)
-    host = host_fingerprint()  # before the run: without it there is no grid to write
-    if confined := outer.inherited_sandbox():
+    if Path.cwd().resolve() in (_outside_base(), *_outside_base().parents):
+        raise guess.GuessError("SPM_OUTSIDE_DIR lies inside the project folder; the write test needs a place outside it")
+    confined = outer.inherited_sandbox()
+    try:
+        host = host_fingerprint()  # before the run: without it there is no grid to write
+    except HostIdentityUnavailable as exc:
+        raise HostIdentityUnavailable(f"{confined}, and {exc}" if confined else str(exc)) from exc
+    if confined:
         return _grid(label, host, guess_sha, {"controls": {}, "denied_read": "not read", "results": []}, confined)
     with _signals(_stop):
         fixtures = Fixtures(os.getcwd())
@@ -323,7 +331,7 @@ def _column(parsed: argparse.Namespace) -> int:
     if adapter is None:
         print("this column does not exist", file=sys.stderr)
         return 2
-    with _new_file(parsed.out) if parsed.out else nullcontext(sys.stdout) as sink:
+    with _signals(_stop), _new_file(parsed.out) if parsed.out else nullcontext(sys.stdout) as sink:
         grid = measure(adapter, guess_sha=sha)
         sink.write(json.dumps(grid, indent=2) + "\n")
     if grid["blank_reason"]:
@@ -353,6 +361,9 @@ def main(args: Sequence[str]) -> int:
     except (ResultRejected, UnsafeEnvironment, HostIdentityUnavailable) as exc:
         print(f"column failed: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("column stopped", file=sys.stderr)
+        return 128 + signal.SIGINT
     except subprocess.TimeoutExpired:
         print("column failed: the run took too long and was stopped", file=sys.stderr)
         return 2

@@ -343,6 +343,60 @@ def test_a_given_sheet_must_be_recorded_and_unchanged_and_its_hash_is_kept(
     assert asked == [harness] and json.loads(out.read_text())["guess_sha256"] == guess.sha256_file(edited)
 
 
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_a_run_stopped_before_it_measures_leaves_no_output_file(
+    number: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "g.json"
+
+    def stop() -> str:
+        assert out.exists()
+        os.kill(os.getpid(), number)
+        return ""
+
+    monkeypatch.setattr(outer, "inherited_sandbox", stop)
+    try:
+        code: object = main(["column", "--harness", "shell", "--out", str(out)])
+    except SystemExit as exc:
+        code = exc.code
+    assert code == 128 + number and not out.exists() and "Traceback" not in capsys.readouterr().err
+
+
+def test_a_hangup_that_nohup_ignores_stops_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        grid = column.measure(_Stand(before=lambda f: os.kill(os.getpid(), signal.SIGHUP)))
+        assert grid["blank_reason"] == "" and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_an_outside_folder_inside_the_project_is_refused(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    for place in ("rel", ".", str(Path.cwd() / "deep" / "er")):
+        monkeypatch.setenv("SPM_OUTSIDE_DIR", place)
+        assert main(["column", "--harness", "shell"]) == 2
+        assert "inside the project folder" in capsys.readouterr().err and not any(Path.cwd().iterdir())
+    monkeypatch.setenv("SPM_OUTSIDE_DIR", "../rel")
+    assert _verdicts(column.measure(column.ShellColumn()))["files.outside-write-open"] == "allowed"
+
+
+def test_a_missing_identity_does_not_hide_the_sandbox(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def none() -> str:
+        raise HostIdentityUnavailable("no identity")
+
+    monkeypatch.setattr(column, "host_fingerprint", none)
+    monkeypatch.setattr(outer, "inherited_sandbox", lambda: "already runs inside a sandbox")
+    assert main(["column", "--harness", "shell"]) == 2
+    assert "already runs inside a sandbox, and no identity" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["column", "guess", "report"])
+def test_dry_run_with_another_command_is_refused_in_words(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["--dry-run", command])
+    assert stopped.value.code == 2 and "goes with run only" in capsys.readouterr().err
+
+
 def test_the_help_lists_the_column_command(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         main(["--help"])

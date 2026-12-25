@@ -82,7 +82,8 @@ told to hide. It is the only control that shows confinement was on. The plain sh
 to read it, and each grid says which was expected (`denied_expected`). The child reads it before
 and after the tests, and one wrong read leaves the column blank. When the child has ended, the
 launcher reads that file and the list of fixtures itself, and a change to either leaves the column
-blank. A blank column exits with 1, every other failure with 2.
+blank. A blank column exits with 1, every other failure with 2. A run you stop exits with 130 (Ctrl-C),
+143 (SIGTERM) or 129 (SIGHUP) and leaves nothing behind.
 
 The environment is trimmed: the child gets `PATH`, its run id and its label. For each proxy variable
 that is set, it gets a fixed placeholder, never the value. So the two proxy tests say whether the
@@ -99,5 +100,6 @@ closes it. It is "not tested" unless the file and its place are as the launcher 
 A run killed outright (SIGKILL) cannot clean up. It leaves the empty `--out` file and two folders:
 `.spm-col-*` in the project folder and `.spm-outside-dir-*` under
 `~/.cache/sandbox-probe-matrix/outside` (or `$SPM_OUTSIDE_DIR`). Each folder holds a `.gitignore`
-with `*`, so git shows nothing. Delete all three by hand.
+with `*`, so git shows nothing. The measuring process can write there for a few more seconds. Then delete
+all three by hand.
 Results stay on your machine.
