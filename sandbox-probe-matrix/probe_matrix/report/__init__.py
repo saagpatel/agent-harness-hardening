@@ -9,7 +9,7 @@ import re
 import sys
 from typing import Any, Literal
 
-from probe_matrix.files import NotOurs, may_replace, replace_file
+from probe_matrix.files import Refused, check_free, save_over, target_for, write_new
 from probe_matrix.spec import Category, SCHEMA, Verdict
 
 Grid = dict[str, Any]
@@ -90,20 +90,19 @@ def save_baseline(grids: list[Grid], path: str | Path) -> None:
     Path(path).write_text(json.dumps(_clean(grids), indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
 
-def _is_baseline(data: bytes) -> bool:
+def _is_baseline(path: str) -> bool:
+    """Only a file that holds what a baseline holds, and nothing more, may be replaced: a list of whole grids or columns is
+    a measurement. Baselines of older versions have no `blank_reason`."""
     try:
-        return isinstance(json.loads(data), list)
-    except (ValueError, RecursionError):
+        saved = json.loads(Path(path).read_text(encoding='utf-8'))
+        return [{'blank_reason': '', **grid} for grid in saved] == load_baseline(path)
+    except (ValueError, LookupError, TypeError, AttributeError, OverflowError, RecursionError):
         return False
-
-
-def _is_page(data: bytes) -> bool:
-    return data.startswith(b'<!doctype html>') and b'<title>Probe matrix</title>' in data[:1000]
 
 
 def load_baseline(path: str | Path) -> list[Grid]:
     data = json.loads(Path(path).read_text(encoding='utf-8'))
-    if not isinstance(data, list):
+    if not isinstance(data, list) or not data:
         raise ValueError('baseline must be a list of grids')
     return _clean(data)
 
@@ -121,12 +120,13 @@ def diff_against_baseline(grids: list[Grid], baseline: list[Grid]) -> DiffResult
     # A baseline is only comparable to a rerun from the SAME machine. Comparing a
     # blocked baseline from machine A against an allowed run from machine B would
     # otherwise be reported as a flipped_open sandbox regression, when it is only
-    # an environmental difference. Refuse it for any two grids, shared or not, and
-    # refuse two sides without a column in common: nothing would be compared.
+    # an environmental difference. Refuse it for any harness and mode that both sides
+    # have, and refuse two sides without one in common: nothing would be compared.
     cur_fp, base_fp = _fingerprints(grids), _fingerprints(baseline)
-    if len({*cur_fp.values(), *base_fp.values()}) > 1:
+    shared = cur_fp.keys() & base_fp.keys()
+    if any(cur_fp[key] != base_fp[key] for key in shared):
         raise ValueError('cross-host baseline comparison refused: host fingerprints differ; compare a rerun from the same machine')
-    if not cur_fp.keys() & base_fp.keys():
+    if not shared:
         raise ValueError('the grids and the baseline have no harness and mode in common, so nothing can be compared')
     current, previous = _cells(grids), _cells(baseline)
     cells: list[DiffCell] = []
@@ -252,8 +252,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='a run grid JSON (repeatable); omit to read one from stdin')
     parser.add_argument('--baseline', metavar='FILE', help='baseline grid(s) to compare against')
     parser.add_argument('--diff', action='store_true', help='show the diff vs the baseline')
-    parser.add_argument('--save-baseline', metavar='FILE', help='save the given grids as a baseline')
-    parser.add_argument('--html', metavar='FILE', help='also write a static HTML report here')
+    parser.add_argument('--save-baseline', metavar='FILE', help='save the given grids as a baseline; replaces only a baseline')
+    parser.add_argument('--html', metavar='FILE', help='also write a static HTML report: a new file, an existing one is never overwritten')
     parsed = parser.parse_args(argv)
 
     if parsed.grid:
@@ -289,35 +289,41 @@ def main(argv: list[str] | None = None) -> int:
         print(f'report: {exc}', file=sys.stderr)
         return 2
 
-    # Refuse a place that is also an input (directly, or through a link, or as the file behind stdin): writing
-    # there would destroy a measurement. Only --baseline and --save-baseline may be the same file.
-    inputs = list(parsed.grid) or ['/dev/stdin']
+    # Every place is looked at before anything is written. A page needs a free place. A baseline may replace a baseline,
+    # but never a grid that is read here (directly, through a link, or as the file behind stdin).
     try:
-        if parsed.html and _aliases_any(parsed.html, [p for p in (parsed.baseline, parsed.save_baseline, *inputs) if p]):
-            raise NotOurs('--html path aliases a grid or baseline file; refusing')
-        if parsed.save_baseline and _aliases_any(parsed.save_baseline, inputs):
-            raise NotOurs('--save-baseline would replace a grid that is read here; refusing')
+        target = None
         if parsed.save_baseline:
-            if any(all(row['verdict'] == Verdict.SKIPPED.value for row in grid['results']) for grid in grids):
-                raise NotOurs('a grid without a single answer, such as a dry run, is not saved as a baseline')
-            may_replace(parsed.save_baseline, _is_baseline)
+            answers = {Verdict.ALLOWED.value, Verdict.BLOCKED.value}
+            if not grids or any(not answers & {row['verdict'] for row in grid['results']} for grid in grids):
+                raise Refused('a baseline needs a grid, and every grid an answer (allowed or blocked), so nothing is saved')
+            if len(set(_fingerprints(grids).values())) > 1:
+                raise Refused('the grids are from different machines, and such a baseline could never be compared; nothing is saved')
+            if _aliases_any(parsed.save_baseline, [*parsed.grid, '/dev/stdin']):
+                raise Refused('--save-baseline would replace a grid that is read here; refusing')
+            target = target_for(parsed.save_baseline, _is_baseline)
         if parsed.html:
-            may_replace(parsed.html, _is_page)
+            check_free(parsed.html)
+            if target and _aliases_any(parsed.html, [target.path]):
+                raise Refused('--html and --save-baseline name the same file; refusing')
 
-        # Deliver ALL requested output (stdout and HTML) and flush it BEFORE replacing the baseline. If any
-        # write fails, the old baseline is still there, so a retry still sees the unreported regression.
-        payload = json.dumps(_clean(grids), indent=2, allow_nan=False) + '\n' if parsed.save_baseline else ''
+        # Deliver ALL requested output (stdout and HTML) and flush it BEFORE the baseline. If any write fails,
+        # the old baseline is still there, so a retry still sees the unreported regression.
+        payload = json.dumps(_clean(grids), indent=2, allow_nan=False) + '\n' if target else ''
         sys.stdout.write(terminal_out + '\n')
         sys.stdout.flush()
         if html_out is not None and parsed.html:
-            replace_file(parsed.html, html_out)
-        if parsed.save_baseline:
-            Path(parsed.save_baseline).parent.mkdir(parents=True, exist_ok=True)
-            replace_file(parsed.save_baseline, payload)
-    except NotOurs as exc:
+            write_new(parsed.html, html_out)
+        if target:
+            save_over(target, payload)
+    except Refused as exc:
         print(f'report: {exc}', file=sys.stderr)
         return 2
-    except OSError as exc:
-        print(f'report: an output could not be written ({exc.strerror or "file error"})', file=sys.stderr)
+    except FileExistsError:
+        print('report: an output file already exists; not overwriting it', file=sys.stderr)
+        return 2
+    except (OSError, UnicodeEncodeError) as exc:
+        why = exc.strerror or 'file error' if isinstance(exc, OSError) else 'this terminal or file cannot show a character of it'
+        print(f'report: an output could not be written ({why})', file=sys.stderr)
         return 2
     return 0

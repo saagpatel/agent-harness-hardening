@@ -37,9 +37,16 @@ uv run spm report --baseline baseline.json --diff
 A grid with a `blank_reason` has no cells. The report shows the reason, and `--diff` and
 `--save-baseline` refuse such a grid on either side.
 
-`report` and `run` write a file whole or not at all, and replace only a file of the same kind: a page, a baseline or
-a `run` grid. A grid that is read is never replaced, and a baseline must hold at least one answer per grid. `--diff` needs one
-machine and a column in common. An output that cannot be written is one line and exit code 2.
+`report --html` and `run --out` write a new file and never replace anything: a link, a folder, a pipe, a device and
+an empty file count as taken too. Only `/dev/null` may be named, and nothing is written then. Name a new file for each
+run, or delete the old one first. The disk must know hard links.
+
+`--save-baseline` replaces a file only if that is a baseline itself, and never a grid that is read in the same command.
+It needs at least one grid, all from one machine, and in each one test that was allowed or blocked. A list of whole
+grids is not a baseline, and a write-protected one stays. A new baseline can be read only by you, and
+an old one keeps its mode. `--diff` needs a harness and
+mode that both sides have, measured on the same machine. An output that is refused or cannot be written
+is one line and exit code 2.
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
 

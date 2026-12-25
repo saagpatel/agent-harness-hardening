@@ -17,10 +17,11 @@ import json
 import os
 import re
 import sys
-import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+
+from probe_matrix.files import write_new
 
 FORMAT = "spm-guess/v1"
 COLUMNS = ("Plain shell", "Claude Code (sandbox on)", "Codex (workspace-write)")
@@ -184,13 +185,9 @@ def _real(path: Path) -> Path:
 
 def _write_new(path: Path, text: str) -> None:
     """The whole file or none, and never over one that is there."""
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=".spm-guess-", delete=False) as part:
-        try:
-            part.write(text)
-            part.close()
-            os.link(part.name, path)
-        finally:
-            os.unlink(part.name)
+    if os.path.lexists(path):  # /dev/null too: a sheet or a record must be somewhere
+        raise FileExistsError(17, "File exists")
+    write_new(path, text, 0o600)
 
 
 def record_path(sheet: Path) -> Path:
