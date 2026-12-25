@@ -38,6 +38,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Forward report arguments verbatim, including future reporter options.
     if args and args[0] == "report":
         return _report(args[1:])
+    if args and args[0] in {"guess", "column", "child"}:
+        from probe_matrix import column
+
+        return column.main(args)
     parser = argparse.ArgumentParser(prog="spm")
     parser.add_argument("--dry-run", action="store_true", help="enumerate without probe actions")
     commands = parser.add_subparsers(dest="command", required=True)

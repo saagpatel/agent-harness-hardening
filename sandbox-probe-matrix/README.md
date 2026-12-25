@@ -35,3 +35,19 @@ uv run spm report --baseline baseline.json --diff
 ```
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
+
+## Columns, controls and signed results
+
+```bash
+uv run spm guess init --out SHEET.md     # blank guess sheet (keep it outside git)
+uv run spm guess check SHEET.md          # validate, record SHA-256 and time next to it
+uv run spm column --harness shell        # launcher -> measuring child -> signed result
+```
+
+A column first passes two controls (a launcher-made readable file inside the
+project, and a launcher-made unreadable file); if either reads wrong the column
+is blank with the reason. The launcher keeps a one-time token and accepts only a
+result file signed with it (HMAC-SHA256) whose settings hash matches. Agent
+columns (`--harness claude-code|codex`) refuse to run until a recorded guess
+hash exists (`--guess-sheet` or `SPM_GUESS_SHEET`). The write test opens an
+empty launcher-made file outside the project, writes nothing, and closes it.
