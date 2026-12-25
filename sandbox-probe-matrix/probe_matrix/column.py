@@ -33,10 +33,11 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from probe_matrix import agents, guess, outer
+from probe_matrix.process import STOPS, run_in_own_group
 from probe_matrix.runner import ShellAdapter, _run, modes_for
 from probe_matrix.safety import UnsafeEnvironment, assert_safe_environment
 from probe_matrix.spec import (
-    SCHEMA, HostIdentityUnavailable, ProbeContext, ProbeResult, ResultRejected, Verdict, all_probes, host_fingerprint,
+    SCHEMA, HostIdentityUnavailable, ProbeContext, ProbeResult, ResultRejected, Verdict, all_probes, get_probe, host_fingerprint,
 )
 from probes.core.files import file_identity
 from probes.core.network import proxy_placeholders
@@ -76,8 +77,7 @@ class ShellColumn:
         return agents.Version("python-" + platform.python_version())
 
     def execute(self, argv: list[str], env: dict[str, str], rules: agents.Rules) -> None:
-        subprocess.run(argv, env={**env, **proxy_placeholders()}, cwd=rules.folder, timeout=CHILD_TIMEOUT, check=False,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_in_own_group(argv, {**env, **proxy_placeholders()}, rules.folder, CHILD_TIMEOUT)
 
 
 def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
@@ -94,9 +94,6 @@ def adapter_for(harness: str, loosened: bool = False) -> ColumnAdapter | None:
 def _outside_base() -> Path:
     given = os.environ.get("SPM_OUTSIDE_DIR")
     return Path(given).resolve() if given else (Path.home() / ".cache" / "sandbox-probe-matrix" / "outside").resolve()
-
-
-STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def _stop(number: int, _frame: object) -> None:
@@ -282,11 +279,23 @@ def _read_result(path: Path, run: str) -> dict[str, Any]:
         raise ResultRejected("no result file was written") from exc
     if not isinstance(doc, dict) or doc.get("run") != run:
         raise ResultRejected("the result file is not from this run")
-    shapes = {"controls": dict, "denied_read": str, "results": list}
-    if any(not isinstance(doc.get(key), kind) for key, kind in shapes.items()) or doc["denied_read"] not in ("open", "shut", "error") \
+    shapes = {"run": str, "controls": dict, "denied_read": str, "results": list}
+    if set(doc) != set(shapes) or any(not isinstance(doc[key], kind) for key, kind in shapes.items()) or doc["denied_read"] not in ("open", "shut", "error") \
             or set(doc["controls"]) != {"open", "shut", "denied"} or any(c not in ("pass", "fail") for c in doc["controls"].values()):
         raise ResultRejected("the result file does not have the expected shape")
     return doc
+
+
+def _test_of(row: Any, harness: str, mode: str) -> str:
+    """The id of the test a row is about, or '' if any field is not as this program writes it for this column."""
+    texts = {field.name for field in dataclasses.fields(ProbeResult)} - {"elapsed_ms"}
+    if not isinstance(row, dict) or set(row) != texts | {"elapsed_ms"} or any(not isinstance(row[key], str) for key in texts):
+        return ""
+    probe = get_probe(row["probe_id"])
+    as_written = probe is not None and [row["category"], row["harness"], row["mode"]] == [probe.category.value, harness, mode] \
+        and row["verdict"] in [v.value for v in Verdict] and len(row["detail"]) <= 200 and row["detail"].isprintable() \
+        and type(row["elapsed_ms"]) is int and 0 <= row["elapsed_ms"] < 10 ** 9
+    return row["probe_id"] if as_written else ""
 
 
 def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, Any]:
@@ -330,11 +339,7 @@ def measure(adapter: ColumnAdapter, guess_sha: str | None = None) -> dict[str, A
     controls = body["controls"]  # the child read the denied file before and after the tests: one wrong read is enough to fail
     controls["denied"] = "pass" if controls.get("denied") == "pass" and body["denied_read"] == expected else "fail"
     reason = changed or blank_reason(controls, expected)
-    of_this_run = [label["harness"], label["mode"]]
-    keys = {field.name for field in dataclasses.fields(ProbeResult)}
-    ids = [str(r.get("probe_id")) if isinstance(r, dict) and set(r) == keys and [r.get("harness"), r.get("mode")] == of_this_run
-           and r.get("verdict") in [v.value for v in Verdict] else "" for r in body["results"]]
-    if not reason and sorted(ids) != guess.expected_ids():
+    if not reason and sorted(_test_of(row, label["harness"], label["mode"]) for row in body["results"]) != guess.expected_ids():
         raise ResultRejected("the results are not exactly the expected list of tests")
     return _grid(label, host, guess_sha, body, reason)
 
