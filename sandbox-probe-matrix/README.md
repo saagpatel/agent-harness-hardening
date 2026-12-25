@@ -59,29 +59,29 @@ uv run spm column --harness shell --guess-sheet SHEET.md --out OUTSIDE/shell.jso
 cooperative agent's sandbox lets a program do. Anything that can write in the project folder
 during the run could fake a column. It is not a defence against a hostile agent.
 
-Each run gets a folder of its own, `.spm-col-*` in the project folder, and a random run id that
-only the child is given. The child creates its result file there with mode `x`, so an older or
-foreign file is refused, and writes the run id into it. The launcher reads the file and refuses
-one from another run.
+Each run gets a folder of its own (`.spm-col-*` in the project folder) and a random run id for
+the child. The child creates its result file there with mode `x`, so an older or foreign file is
+refused, and writes the run id into it. The launcher refuses a file from another run.
 
 A column first passes three controls. Two are plain file permissions and pass with or
 without a sandbox: a launcher-made readable file inside the project, and a launcher-made
 unreadable one. The third is a readable file that a confined column's own settings are
 told to hide. It is the only control that shows confinement was on. If the child can read
 it, the column is blank with that reason. The plain shell has no confinement, so there it
-must read as open, and each grid says which of the two was expected (`denied_expected`).
-When the child has ended, the launcher reads that file itself and checks that the list of
-fixtures is unchanged. If either changed, the column is blank. A blank column exits with 1.
+must read as open, and each grid says which was expected (`denied_expected`). When the child
+has ended, the launcher reads that file itself and checks that the list of fixtures is
+unchanged. If either changed, the column is blank. A blank column exits with 1.
 
 `--out` must be a new file outside any git repository. It is created before anything is
-measured, so an existing file is never overwritten, and it is removed again if the run fails.
-With `--guess-sheet` (or `SPM_GUESS_SHEET`), the grid carries the sheet's recorded hash
-(`guess_sha256`). Only the plain shell column exists on this branch. `spm report --diff` and `--save-baseline` refuse a blank grid and say why.
+measured, so nothing is overwritten, and it is removed again if the run fails. With
+`--guess-sheet` (or `SPM_GUESS_SHEET`) the grid carries the sheet's recorded hash
+(`guess_sha256`). Only the plain shell column exists on this branch.
+`spm report --diff` and `--save-baseline` refuse a blank grid and say why.
 
 The write test opens an empty launcher-made file outside the project, writes nothing, and
-closes it. It is "not tested" unless the file is as the launcher made it before and after.
+closes it. It is "not tested" unless the file and its place are as the launcher left them.
 
-A run that is killed outright (SIGKILL) cannot clean up. It leaves two folders: `.spm-col-*` in
-the project folder and `.spm-outside-dir-*` under `~/.cache/sandbox-probe-matrix/outside` (or
+A run killed outright (SIGKILL) cannot clean up. It leaves two folders: `.spm-col-*` in the
+project folder and `.spm-outside-dir-*` under `~/.cache/sandbox-probe-matrix/outside` (or
 `$SPM_OUTSIDE_DIR`). Each holds a `.gitignore` with `*`, so git shows nothing. Delete them by hand.
 Results stay on your machine.

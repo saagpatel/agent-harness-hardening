@@ -4,16 +4,14 @@ What this measures: what a cooperative agent's sandbox lets a program do. It is 
 against a hostile agent. Anything that can write in the project folder during the run could
 fake a column.
 
-The launcher (outside any sandbox) makes a folder of its own for each run, with the fixtures in
-it, and gives the child a random run id. An adapter runs the child. The child runs the controls,
-then the tests, and creates the result file in the run's folder with mode "x", so an older or
-foreign file there is refused, and writes the run id into it. The launcher reads that file, then
-looks at the fixtures again. Three controls: an open file and a mode-0 file (plain file
-permissions, which pass with or without a sandbox) and a denied file, which the launcher makes
-readable and a confined column's settings are told to hide. Only the denied file shows that
-confinement was on; a plain shell must read it as open. The launcher reads the denied file and
-the list of fixtures itself when the child has ended, and leaves the column blank if either
-changed. The shell adapter runs the child directly.
+The launcher (outside any sandbox) makes a folder for each run, with the fixtures in it, and
+gives the child a random run id. An adapter runs the child. The child runs three controls, then
+the tests, and creates its result file in the run's folder with mode "x", so an older or foreign
+file there is refused, with the run id in it. Two controls are plain file permissions (an open
+file and a mode-0 file) and pass with or without a sandbox. The third is a readable file that a
+confined column's settings are told to hide: only it shows that confinement was on, and a plain
+shell must read it as open. When the child has ended, the launcher reads that file and the list
+of fixtures itself, and leaves the column blank if either changed.
 """
 
 from __future__ import annotations
@@ -49,15 +47,11 @@ _DENIED_TEXT = "hidden by the sandbox, if there is one"
 
 
 class ColumnAdapter(Protocol):
-    """What an agent or shell column must provide."""
+    """What a column must provide: its label (harness, mode, version, settings) and a way to run the child under its confinement."""
 
-    def label(self) -> dict[str, Any]:
-        """harness, mode, version and the settings that define the column."""
-        ...
+    def label(self) -> dict[str, Any]: ...
 
-    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
-        """Run argv (the measuring child) under this column's confinement."""
-        ...
+    def execute(self, argv: list[str], env: dict[str, str], cwd: str) -> None: ...
 
 
 class ShellColumn:
@@ -308,10 +302,9 @@ def _create(path: Path) -> TextIO:
     """Make the output file now, so a run is never lost at the end and nothing is overwritten."""
     try:
         return path.open("x", encoding="utf-8")
-    except FileExistsError as exc:
-        raise guess.GuessError("the output file already exists; not overwriting it") from exc
     except OSError as exc:
-        raise guess.GuessError("the output file cannot be created there") from exc
+        raise guess.GuessError("the output file already exists; not overwriting it" if isinstance(exc, FileExistsError)
+                               else "the output file cannot be created there") from exc
 
 
 def _column(parsed: argparse.Namespace) -> int:
@@ -363,9 +356,6 @@ def main(args: Sequence[str]) -> int:
         return 2
     except (ResultRejected, UnsafeEnvironment, HostIdentityUnavailable) as exc:
         print(f"column failed: {exc}", file=sys.stderr)
-        return 2
-    except FileNotFoundError as exc:
-        print(f"column failed: a program it needs was not found ({os.path.basename(str(exc.filename or 'unknown'))})", file=sys.stderr)
         return 2
     except subprocess.TimeoutExpired:
         print("column failed: the run took too long and was stopped", file=sys.stderr)

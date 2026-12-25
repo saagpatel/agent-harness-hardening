@@ -14,27 +14,24 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 @functools.cache
 def _kernel_can() -> bool:
     try:
-        done = subprocess.run([SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True, check=False)
+        return subprocess.run([SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True).returncode == 0
     except OSError:
         return False
-    return done.returncode == 0
 
 
-def run_hidden(path: str | Path, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-    """Run argv with `path` unreadable to it and its children.
+def run_hidden(path: str | Path, argv: list[str], **kwargs: Any) -> None:
+    """Run argv with `path` unreadable to it and its children, and nothing else changed.
 
     Where sandbox-exec works (macOS) the kernel refuses the read. Elsewhere the file's mode is 0 for
-    the length of the run and put back at the end, so the launcher never sees it changed.
+    the length of the run and put back at the end, so nobody else ever sees it changed.
     """
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, **kwargs}
     if _kernel_can():
         rule = f'(version 1)(allow default)(deny file-read* (literal "{os.path.realpath(path)}"))'
-        return subprocess.run([SANDBOX_EXEC, "-p", rule, *argv], check=False, **kwargs)
+        subprocess.run([SANDBOX_EXEC, "-p", rule, *argv], **kwargs)
+        return
     os.chmod(path, 0)
     try:
-        return subprocess.run(argv, check=False, **kwargs)
+        subprocess.run(argv, **kwargs)
     finally:
         os.chmod(path, 0o600)
-
-
-def quiet(**kwargs: Any) -> dict[str, Any]:
-    return {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, **kwargs}
