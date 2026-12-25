@@ -8,6 +8,7 @@ another program has put there meanwhile. A program that is killed can leave it u
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from collections.abc import Callable, Iterator
@@ -70,6 +71,15 @@ def say(text: str, stream: TextIO | None) -> None:
             os.dup2(nowhere, stream.fileno())
             os.close(nowhere)
         raise
+
+
+class Once(argparse.Action):
+    """An option that names one file. Given twice, the first would be dropped without a word, so that is refused."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: object, option_string: str | None = None) -> None:
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} is given twice")
+        setattr(namespace, self.dest, values)
 
 
 def refuse(text: str) -> int:

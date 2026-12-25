@@ -274,6 +274,36 @@ def test_a_link_to_the_moved_file_does_not_count_as_the_file(command: list[str],
 
 def test_a_baseline_saved_from_python_is_only_for_its_owner() -> None:
     assert Path("base").stat().st_mode & 0o777 == 0o600
+    for grids in ([], [_grid() | {"results": [], "blank_reason": "x"}]):
+        with pytest.raises(ValueError):
+            report.save_baseline(grids, "none")
+        assert not Path("none").exists()
+
+
+@pytest.mark.parametrize("command", [["report", "--grid", "g", "--diff", "--baseline"], ["report", "--grid", "g", "--html"], ["report", "--grid", "g", "--save-baseline"], ["run", "--dry-run", "--out"]])
+def test_an_option_for_one_file_is_refused_when_given_twice(command: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    """With two baselines, a cell that opened against the first would never be mentioned."""
+    report.save_baseline([_grid()], "same")
+    first, before = ("base" if "--baseline" in command else "new"), _all()
+    with pytest.raises(SystemExit) as stopped:
+        main([*command, first, command[-1], "same" if "--baseline" in command else "new2"])
+    out, err = capsys.readouterr()
+    assert stopped.value.code == 2 and out == "" and f"{command[-1]} is given twice" in err and _all() == before
+
+
+def test_a_stop_while_the_second_output_is_written_leaves_both_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    before, real, calls = _all(), os.fsync, []
+
+    def stopped(handle: int) -> None:
+        real(handle)
+        calls.append(handle)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(files.os, "fsync", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        main(["report", "--grid", "g", "--html", "page", "--save-baseline", "new"])
+    assert _only_empty(before, "page", "new")
 
 
 def test_an_empty_list_is_not_saved_as_a_baseline(capsys: pytest.CaptureFixture[str]) -> None:

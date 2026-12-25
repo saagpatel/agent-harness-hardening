@@ -50,8 +50,8 @@ save it under a new name and then move it. The old one may be compared in the sa
 uv run spm report --grid GRID.json --baseline baseline.json --diff --save-baseline new.json && mv new.json baseline.json
 ```
 
-A baseline needs at least one grid, all from one machine, and in each one test that was allowed or blocked. Only you can read
-the new file. `--diff` needs a harness and mode that both sides have, measured on the same machine, and a test in common. A
+A baseline needs at least one grid, all from one machine, and in each one test that was allowed or blocked. The new file
+gets mode 0600. `--diff` needs a harness and mode that both sides have, measured on the same machine, and a test in common. A
 grid, a baseline or an output that `report` refuses is one line and exit code 2.
 
 Stdlib-only; `uv` is used for the dev toolchain (pytest, pyright) only.
